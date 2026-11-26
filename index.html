@@ -1,0 +1,2079 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>雲上の王都｜コードだけで描いた3D</title>
+<style>
+html,body{margin:0;height:100%;background:#05060a;overflow:hidden;font-family:"Hiragino Sans","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;color:#f4efe6}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+.hud{position:fixed;left:18px;top:14px;pointer-events:none;text-shadow:0 1px 8px rgba(0,0,0,.6)}
+.hud .ttl{font-size:22px;font-weight:800;letter-spacing:.12em}
+.hud .sub{font-size:12px;opacity:.82;margin-top:2px}
+.panel{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);width:min(1040px,calc(100% - 20px));box-sizing:border-box;
+  background:rgba(10,12,18,.62);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.14);border-radius:14px;
+  padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center;font-size:13px}
+.seg{display:flex;gap:4px;flex-wrap:wrap}
+button,select{font:inherit;color:#f4efe6;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);border-radius:9px;padding:6px 11px;cursor:pointer}
+button:hover{background:rgba(255,255,255,.16)}
+button.on{background:#c9a227;border-color:#e8c65a;color:#151006;font-weight:700}
+.time{display:flex;align-items:center;gap:8px;flex:1;min-width:220px}
+.time input{flex:1;accent-color:#e8c65a}
+#tlabel{min-width:56px;text-align:right;font-variant-numeric:tabular-nums}
+#stat{font-size:11px;opacity:.7;font-variant-numeric:tabular-nums}
+.help{position:fixed;right:16px;top:16px;font-size:11px;opacity:.75;text-align:right;line-height:1.6;pointer-events:none;text-shadow:0 1px 6px rgba(0,0,0,.7)}
+.loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:#05060a;font-size:15px;letter-spacing:.05em;text-align:center;padding:24px}
+.loading small{opacity:.6}
+@media (max-width:700px){.help{display:none}.hud .ttl{font-size:18px}}
+</style></head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud"><div class="ttl">雲上の王都</div><div class="sub">画像も3Dモデルも使わず、Claude Opus 5.6 が書いたシェーダーで光をその場で計算</div></div>
+<div class="help">ドラッグ：回す　ホイール／2本指：寄る・引く<br>Shift＋ドラッグ：ずらす　ダブルクリック：王宮へ戻る<br>止めると、画がだんだん細かくなります</div>
+<div class="panel">
+  <div class="seg"><button id="mFilm" class="on">映画</button><button id="mFree">自由に見る</button></div>
+  <button id="play">一時停止</button>
+  <div class="time"><span id="tname">再生位置</span><input id="time" type="range" min="0" max="60" step="0.01" value="0"><span id="tlabel">0.0 秒</span></div>
+  <div class="seg" id="presets" style="display:none"></div>
+  <select id="quality" title="止まっているときの画の細かさ"><option value="0.5">速さ優先</option><option value="0.75" selected>標準</option><option value="1">高画質</option></select>
+  <button id="shot">静止画を保存</button>
+  <span id="stat"></span>
+</div>
+<div class="loading" id="loading">光の計算を準備しています…<small>初めて開いたときは、十数秒から1分ほどかかります</small></div>
+<script>
+(function(){
+const __M = {};
+// ---- src/engine/gl.js
+__M["src/engine/gl.js"] = (function(){
+// WebGL2 の薄い道具箱。外部ライブラリは使わない。
+const VS_FULL = `#version 300 es
+out vec2 vUv;
+void main(){ vec2 p = vec2(float((gl_VertexID<<1)&2), float(gl_VertexID&2)); vUv = p; gl_Position = vec4(p*2.0-1.0, 0.0, 1.0); }`;
+
+class GLX {
+  constructor(canvas) {
+    const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+    if (!gl) throw new Error('WebGL2 が使えません');
+    this.gl = gl; this.canvas = canvas;
+    if (!gl.getExtension('EXT_color_buffer_float')) throw new Error('EXT_color_buffer_float がありません');
+    gl.getExtension('OES_texture_float_linear');
+    gl.getExtension('EXT_float_blend');
+    this.vao = gl.createVertexArray();
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    this.programs = [];
+  }
+
+  compile(type, src, name) {
+    const gl = this.gl, s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(s) || '';
+      const m = /ERROR: \d+:(\d+)/.exec(log); const ln = m ? +m[1] : 0;
+      const lines = src.split('\n'); const ctx = lines.slice(Math.max(0, ln - 4), ln + 2).map((l, i) => `${Math.max(0, ln - 4) + i + 1}: ${l}`).join('\n');
+      throw new Error(`シェーダーのコンパイル失敗 [${name}]\n${log}\n${ctx}`);
+    }
+    return s;
+  }
+
+  program(name, fs, vs = VS_FULL) {
+    const gl = this.gl, p = gl.createProgram();
+    gl.attachShader(p, this.compile(gl.VERTEX_SHADER, vs, name + '.vs'));
+    gl.attachShader(p, this.compile(gl.FRAGMENT_SHADER, fs, name + '.fs'));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(`リンク失敗 [${name}] ${gl.getProgramInfoLog(p)}`);
+    const uni = {};
+    const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) {
+      const info = gl.getActiveUniform(p, i);
+      const base = info.name.replace(/\[0\]$/, '');
+      uni[base] = { loc: gl.getUniformLocation(p, info.name), type: info.type, size: info.size };
+    }
+    const prog = { p, uni, name, lines: (fs.match(/\n/g) || []).length + (vs === VS_FULL ? 0 : (vs.match(/\n/g) || []).length) };
+    this.programs.push(prog);
+    return prog;
+  }
+
+  use(prog, uniforms) {
+    const gl = this.gl; gl.useProgram(prog.p);
+    let unit = 0;
+    for (const k in uniforms) {
+      const u = prog.uni[k]; if (!u) continue;
+      const v = uniforms[k];
+      switch (u.type) {
+        case gl.FLOAT: if (u.size > 1) gl.uniform1fv(u.loc, v); else gl.uniform1f(u.loc, v); break;
+        case gl.FLOAT_VEC2: gl.uniform2fv(u.loc, v); break;
+        case gl.FLOAT_VEC3: gl.uniform3fv(u.loc, v); break;
+        case gl.FLOAT_VEC4: gl.uniform4fv(u.loc, v); break;
+        case gl.INT: case gl.BOOL: if (u.size > 1) gl.uniform1iv(u.loc, v); else gl.uniform1i(u.loc, v); break;
+        case gl.UNSIGNED_INT: gl.uniform1ui(u.loc, v); break;
+        case gl.INT_VEC2: gl.uniform2iv(u.loc, v); break;
+        case gl.FLOAT_MAT3: gl.uniformMatrix3fv(u.loc, false, v); break;
+        case gl.FLOAT_MAT4: gl.uniformMatrix4fv(u.loc, false, v); break;
+        case gl.SAMPLER_2D: case gl.SAMPLER_3D: {
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(u.type === gl.SAMPLER_3D ? gl.TEXTURE_3D : gl.TEXTURE_2D, v && v.tex ? v.tex : v);
+          gl.uniform1i(u.loc, unit++); break;
+        }
+        default: throw new Error(`未対応の uniform 型 ${k} ${u.type}`);
+      }
+    }
+  }
+
+  // 描画先（浮動小数テクスチャ付き FBO）
+  target(w, h, { fmt = 'rgba16f', filter = 'linear', wrap = 'clamp', count = 1 } = {}) {
+    const gl = this.gl;
+    const F = { rgba16f: [gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT], rgba32f: [gl.RGBA32F, gl.RGBA, gl.FLOAT], rgba8: [gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE], r16f: [gl.R16F, gl.RED, gl.HALF_FLOAT], r32f: [gl.R32F, gl.RED, gl.FLOAT], rg16f: [gl.RG16F, gl.RG, gl.HALF_FLOAT] }[fmt];
+    const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    const texs = [];
+    for (let i = 0; i < count; i++) {
+      const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, F[0], w, h);
+      const fl = filter === 'linear' ? gl.LINEAR : gl.NEAREST, wr = wrap === 'repeat' ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, fl); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, fl);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wr); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wr);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, tex, 0);
+      texs.push(tex);
+    }
+    if (count > 1) gl.drawBuffers(texs.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+    const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error(`FBO 不完全 ${fmt} ${st}`);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fb, tex: texs[0], texs, w, h };
+  }
+
+  pair(w, h, opts) { const a = this.target(w, h, opts), b = this.target(w, h, opts); return { a, b, swap() { const t = this.a; this.a = this.b; this.b = t; } }; }
+
+  // 全画面三角形で描く
+  draw(prog, target, uniforms, { blend = null, clear = false, viewport = null } = {}) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null);
+    const w = target ? target.w : this.canvas.width, h = target ? target.h : this.canvas.height;
+    if (viewport) gl.viewport(...viewport); else gl.viewport(0, 0, w, h);
+    if (clear) { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+    if (blend === 'add') { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); }
+    else if (blend === 'alpha') { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); }
+    else gl.disable(gl.BLEND);
+    this.use(prog, uniforms);
+    gl.bindVertexArray(this.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  clear(target, r = 0, g = 0, b = 0, a = 0) {
+    const gl = this.gl; gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null);
+    gl.viewport(0, 0, target ? target.w : this.canvas.width, target ? target.h : this.canvas.height);
+    gl.clearColor(r, g, b, a); gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  // Canvas2D や配列からテクスチャを作る／更新する
+  texture({ w, h, data = null, source = null, fmt = 'rgba8', filter = 'linear', wrap = 'clamp', mip = false, premultiply = false }) {
+    const gl = this.gl, tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+    const F = { rgba8: [gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE], r32f: [gl.R32F, gl.RED, gl.FLOAT], rgba32f: [gl.RGBA32F, gl.RGBA, gl.FLOAT], rgba16f: [gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT], r8: [gl.R8, gl.RED, gl.UNSIGNED_BYTE] }[fmt];
+    const t = { tex, w, h, F, mip, premultiply };
+    const fl = filter === 'linear' ? gl.LINEAR : gl.NEAREST, wr = wrap === 'repeat' ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : fl); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, fl);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wr); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wr);
+    this.update(t, source || data, true);
+    return t;
+  }
+
+  update(t, src, first = false) {
+    const gl = this.gl; gl.bindTexture(gl.TEXTURE_2D, t.tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, t.premultiply ? 1 : 0);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, src && src.getContext ? 1 : 0);
+    if (src && src.getContext) gl.texImage2D(gl.TEXTURE_2D, 0, t.F[0], t.F[1], t.F[2], src);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, t.F[0], t.w, t.h, 0, t.F[1], t.F[2], src);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    if (t.mip) gl.generateMipmap(gl.TEXTURE_2D);
+  }
+}
+
+// ---- 行列とベクトル（列優先 Float32Array(16)）
+const V = {
+  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+  mul: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  len: (a) => Math.hypot(a[0], a[1], a[2]),
+  norm: (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; },
+  lerp: (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t],
+};
+
+// カメラの基底。シェーダー側の光線生成と同じ定義にそろえる。
+function camBasis(cam) {
+  const f = V.norm(V.sub(cam.tgt, cam.pos));
+  let r = V.norm(V.cross([0, 1, 0], f)); // +z を向いたとき +x が画面の右（左手系）
+  let u = V.cross(f, r);
+  const c = Math.cos(cam.roll || 0), s = Math.sin(cam.roll || 0);
+  const r2 = V.add(V.mul(r, c), V.mul(u, s)), u2 = V.add(V.mul(u, c), V.mul(r, -s));
+  return { f, r: r2, u: u2 };
+}
+
+// 視点行列×射影行列（点や線を同じカメラで描くため）
+function viewProj(cam, aspect, near = 0.05, far = 2000) {
+  const { f, r, u } = camBasis(cam); const p = cam.pos;
+  const th = Math.tan((cam.fov * Math.PI / 180) / 2);
+  const view = [r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -V.dot(r, p), -V.dot(u, p), V.dot(f, p), 1];
+  const proj = [1 / (th * aspect), 0, 0, 0, 0, 1 / th, 0, 0, 0, 0, -(far + near) / (far - near), -1, 0, 0, -2 * far * near / (far - near), 0];
+  return mat4mul(proj, view);
+}
+function mat4mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  return o;
+}
+// 3D 点を画面座標（px）へ。カメラの後ろなら null。
+function project(cam, p, W, H) {
+  const { f, r, u } = camBasis(cam); const d = V.sub(p, cam.pos);
+  const z = V.dot(d, f); if (z <= 0.01) return null;
+  const th = Math.tan((cam.fov * Math.PI / 180) / 2);
+  const x = V.dot(d, r) / (z * th * (W / H)), y = V.dot(d, u) / (z * th);
+  return { x: (x * 0.5 + 0.5) * W, y: (0.5 - y * 0.5) * H, z };
+}
+
+// 乱数（mulberry32）。すべての乱数はここから取り、書き出しを決定的にする。
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const mix = (a, b, t) => a + (b - a) * t;
+const ease = {
+  outCubic: (t) => 1 - Math.pow(1 - clamp(t), 3),
+  inCubic: (t) => Math.pow(clamp(t), 3),
+  inOut: (t) => { t = clamp(t); return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; },
+  outExpo: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t))),
+  outBack: (t) => { t = clamp(t); const c = 1.70158; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); },
+  inOutQuint: (t) => { t = clamp(t); return t < 0.5 ? 16 * t ** 5 : 1 - Math.pow(-2 * t + 2, 5) / 2; },
+};
+
+return { VS_FULL, GLX, V, camBasis, viewProj, mat4mul, project, rng, clamp, smooth, mix, ease };
+})();
+// ---- src/engine/glsl_common.js
+__M["src/engine/glsl_common.js"] = (function(){
+// 複数のシェーダーで共有する GLSL 断片
+const GLSL_HEAD = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D;
+`;
+
+const GLSL_RNG = `
+uint gSeed;
+uint pcg(uint v){ uint s = v*747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
+float rnd(){ gSeed = pcg(gSeed); return float(gSeed >> 8) * (1.0/16777216.0); }
+vec2 rnd2(){ float a = rnd(); return vec2(a, rnd()); }
+void seedRng(vec2 fc, int frame, int pass){ gSeed = pcg(uint(fc.x) + pcg(uint(fc.y) + pcg(uint(frame)*131u + uint(pass)*7919u + 17u))); }
+vec2 rndDisk(){ vec2 u = rnd2(); float r = sqrt(u.x), a = 6.2831853*u.y; return r*vec2(cos(a), sin(a)); }
+vec3 rndSphere(){ vec2 u = rnd2(); float z = 1.0-2.0*u.x, r = sqrt(max(0.0,1.0-z*z)), a = 6.2831853*u.y; return vec3(r*cos(a), r*sin(a), z); }
+vec3 cosHemi(vec3 n){ return normalize(n + rndSphere()*0.999); }
+`;
+
+const GLSL_NOISE = `
+float hash11(float p){ p = fract(p*0.1031); p *= p+33.33; p *= p+p; return fract(p); }
+float hash21(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+float hash31(vec3 p3){ p3 = fract(p3*0.1031); p3 += dot(p3, p3.zyx+31.32); return fract((p3.x+p3.y)*p3.z); }
+vec3 hash33(vec3 p3){ p3 = fract(p3*vec3(0.1031,0.1030,0.0973)); p3 += dot(p3, p3.yxz+33.33); return fract((p3.xxy+p3.yxx)*p3.zyx); }
+vec2 hash22(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*vec3(0.1031,0.1030,0.0973)); p3 += dot(p3, p3.yzx+33.33); return fract((p3.xx+p3.yz)*p3.zy); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+  return mix(mix(hash21(i), hash21(i+vec2(1,0)), f.x), mix(hash21(i+vec2(0,1)), hash21(i+vec2(1,1)), f.x), f.y); }
+float vnoise3(vec3 p){ vec3 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+  return mix(mix(mix(hash31(i), hash31(i+vec3(1,0,0)), f.x), mix(hash31(i+vec3(0,1,0)), hash31(i+vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash31(i+vec3(0,0,1)), hash31(i+vec3(1,0,1)), f.x), mix(hash31(i+vec3(0,1,1)), hash31(i+vec3(1,1,1)), f.x), f.y), f.z); }
+float fbm2(vec2 p){ float a = 0.5, s = 0.0; for(int i=0;i<5;i++){ s += a*vnoise(p); p = p*2.03+vec2(17.1,3.7); a *= 0.5; } return s; }
+float fbm3(vec3 p){ float a = 0.5, s = 0.0; for(int i=0;i<4;i++){ s += a*vnoise3(p); p = p*2.02+vec3(7.1,13.7,3.3); a *= 0.5; } return s; }
+`;
+
+const GLSL_SDF = `
+float sdBox(vec3 p, vec3 b){ vec3 q = abs(p)-b; return length(max(q,0.0)) + min(max(q.x,max(q.y,q.z)),0.0); }
+float sdBox2(vec2 p, vec2 b){ vec2 q = abs(p)-b; return length(max(q,0.0)) + min(max(q.x,q.y),0.0); }
+float sdCyl(vec3 p, float r, float h){ vec2 d = vec2(length(p.xz)-r, abs(p.y)-h); return min(max(d.x,d.y),0.0) + length(max(d,0.0)); }
+float sdTorus(vec3 p, float R, float r){ return length(vec2(length(p.xz)-R, p.y)) - r; }
+float sdCapsule(vec3 p, vec3 a, vec3 b, float r){ vec3 pa = p-a, ba = b-a; float h = clamp(dot(pa,ba)/dot(ba,ba),0.0,1.0); return length(pa-ba*h)-r; }
+float smin(float a, float b, float k){ float h = max(k-abs(a-b),0.0)/k; return min(a,b) - h*h*k*0.25; }
+float smax(float a, float b, float k){ return -smin(-a,-b,k); }
+mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c,-s,s,c); }
+`;
+
+const GLSL_COLOR = `
+vec3 aces(vec3 x){ const float a=2.51,b=0.03,c=2.43,d=0.59,e=0.14; return clamp((x*(a*x+b))/(x*(c*x+d)+e),0.0,1.0); }
+vec3 toSrgb(vec3 c){ return mix(12.92*c, 1.055*pow(max(c,vec3(0.0)), vec3(1.0/2.4))-0.055, step(0.0031308, c)); }
+vec3 fromSrgb(vec3 c){ return mix(c/12.92, pow((c+0.055)/1.055, vec3(2.4)), step(0.04045, c)); }
+float luma(vec3 c){ return dot(c, vec3(0.2126,0.7152,0.0722)); }
+// 温度（0..1）から発光色へ。黒→赤→橙→白熱。
+vec3 heat(float t){ t = clamp(t,0.0,1.0); return vec3(smoothstep(0.0,0.35,t), smoothstep(0.2,0.75,t)*0.85, smoothstep(0.55,1.0,t)*0.9) * (0.3+2.2*t*t); }
+`;
+
+return { GLSL_HEAD, GLSL_RNG, GLSL_NOISE, GLSL_SDF, GLSL_COLOR };
+})();
+// ---- src/engine/post.js
+__M["src/engine/post.js"] = (function(){
+// 仕上げ：ブルーム、色収差、周辺減光、トーンマップ（ACES か、色を保つ軟らかいクリップ）、文字レイヤーの合成、粒状ノイズ。
+const { GLSL_HEAD, GLSL_COLOR, GLSL_NOISE } = __M["src/engine/glsl_common.js"];
+
+const FS_RESOLVE = GLSL_HEAD + `in vec2 vUv; out vec4 o; uniform sampler2D uAccum;
+void main(){ vec4 a = texture(uAccum, vUv); o = vec4(a.rgb/max(a.a,1.0), 1.0); }`;
+
+const FS_COPY = GLSL_HEAD + `in vec2 vUv; out vec4 o; uniform sampler2D uTex; uniform float uGain;
+void main(){ o = vec4(texture(uTex, vUv).rgb*uGain, 1.0); }`;
+
+// 場面のつなぎ：0=クロスフェード, 1=ズーム通過（A を拡大しながら B へ）, 2=白飛び, 3=明度ワイプ
+const FS_TRANS = GLSL_HEAD + GLSL_NOISE + `in vec2 vUv; out vec4 o; uniform sampler2D uA, uB; uniform float uK; uniform int uType; uniform vec2 uCenter;
+void main(){
+  vec3 a, b; float k = clamp(uK, 0.0, 1.0);
+  if (uType == 1) {
+    float e = k*k*(3.0-2.0*k);
+    vec2 ua = (vUv-uCenter)/(1.0+e*2.5)+uCenter, ub = (vUv-uCenter)/(0.55+0.45*e)+uCenter;
+    a = vec3(0.0); const int N = 12;
+    for (int i=0;i<N;i++){ float s = float(i)/float(N-1); a += texture(uA, (vUv-uCenter)/(1.0+e*2.5*(1.0+0.25*s))+uCenter).rgb; }
+    a /= float(N);
+    b = (ub.x<0.0||ub.x>1.0||ub.y<0.0||ub.y>1.0) ? vec3(0.0) : texture(uB, ub).rgb;
+    o = vec4(mix(a, b, smoothstep(0.25, 0.9, e)), 1.0); return;
+  }
+  a = texture(uA, vUv).rgb; b = texture(uB, vUv).rgb;
+  if (uType == 2) { float w = sin(k*3.14159); o = vec4(mix(a, b, smoothstep(0.35,0.65,k)) + vec3(1.0,0.97,0.92)*w*w*6.0, 1.0); return; }
+  if (uType == 3) { float n = fbm2(vUv*vec2(6.0,3.5)) + (vUv.x-0.5)*0.4; o = vec4(mix(a, b, smoothstep(-0.15, 0.15, k*1.6-0.3-n*0.9+0.3)), 1.0); return; }
+  o = vec4(mix(a, b, k), 1.0);
+}`;
+
+const FS_DOWN = GLSL_HEAD + `in vec2 vUv; out vec4 o; uniform sampler2D uTex; uniform vec2 uTexel; uniform float uFirst;
+vec3 S(vec2 d){ return texture(uTex, vUv+d*uTexel).rgb; }
+void main(){
+  vec3 a=S(vec2(-2,2)), b=S(vec2(0,2)), c=S(vec2(2,2)), d=S(vec2(-2,0)), e=S(vec2(0,0)), f=S(vec2(2,0)), g=S(vec2(-2,-2)), h=S(vec2(0,-2)), i=S(vec2(2,-2)), j=S(vec2(-1,1)), k=S(vec2(1,1)), l=S(vec2(-1,-1)), m=S(vec2(1,-1));
+  vec3 col = e*0.125 + (a+c+g+i)*0.03125 + (b+d+f+h)*0.0625 + (j+k+l+m)*0.125;
+  if (uFirst > 0.5) { float lum = dot(col, vec3(0.2126,0.7152,0.0722)); col *= 1.0/(1.0+lum*0.12); } // 輝点のちらつきを抑える
+  o = vec4(col, 1.0);
+}`;
+const FS_UP = GLSL_HEAD + `in vec2 vUv; out vec4 o; uniform sampler2D uTex; uniform vec2 uTexel; uniform float uRadius;
+void main(){ vec2 d = uTexel*uRadius; vec3 c = texture(uTex, vUv).rgb*4.0;
+  c += (texture(uTex, vUv+vec2(d.x,0)).rgb + texture(uTex, vUv-vec2(d.x,0)).rgb + texture(uTex, vUv+vec2(0,d.y)).rgb + texture(uTex, vUv-vec2(0,d.y)).rgb)*2.0;
+  c += texture(uTex, vUv+d).rgb + texture(uTex, vUv-d).rgb + texture(uTex, vUv+vec2(d.x,-d.y)).rgb + texture(uTex, vUv+vec2(-d.x,d.y)).rgb;
+  o = vec4(c/16.0, 1.0); }`;
+
+const FS_FINAL = GLSL_HEAD + GLSL_COLOR + GLSL_NOISE + `in vec2 vUv; out vec4 o;
+uniform sampler2D uScene, uBloom, uOverlay; uniform float uTime, uExposure, uBloomAmt, uVignette, uGrain, uCA, uFade, uOvGlow, uSat, uTM; uniform vec3 uLift; uniform vec2 uRes;
+vec3 softclip(vec3 c){ vec3 k = max(c-0.8, 0.0); return min(c, vec3(0.8)) + 0.2*(1.0-exp(-k*5.0)); } // 0.8 まではそのまま。色を変えずに見せたい作風で使う
+void main(){
+  vec2 c = vUv-0.5; float r2 = dot(c,c);
+  vec2 d = c*uCA*r2;
+  vec3 col = vec3(texture(uScene, vUv+d).r, texture(uScene, vUv).g, texture(uScene, vUv-d).b);
+  col += texture(uBloom, vUv).rgb*uBloomAmt;
+  col *= uExposure;
+  col *= 1.0-uVignette*smoothstep(0.25, 1.0, length(c*vec2(1.0,0.82))*1.3);
+  col = uTM > 0.5 ? aces(col) : softclip(col);
+  float l = luma(col); col = mix(vec3(l), col, uSat);
+  col = toSrgb(col) + uLift;
+  vec3 glow = textureLod(uOverlay, vUv, 4.5).rgb + textureLod(uOverlay, vUv, 6.5).rgb;
+  col += glow*uOvGlow;
+  vec4 ov = texture(uOverlay, vUv); col = col*(1.0-ov.a) + ov.rgb;
+  float g = hash31(vec3(gl_FragCoord.xy, mod(uTime*60.0, 1024.0)))-0.5;
+  col += g*uGrain*(0.6+0.8*(1.0-luma(col)));
+  col *= uFade;
+  col += (hash21(gl_FragCoord.xy+17.0)-0.5)/255.0;
+  o = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`;
+
+function createPost(glx, W, H) {
+  const P = { resolve: glx.program('resolve', FS_RESOLVE), copy: glx.program('copy', FS_COPY), trans: glx.program('trans', FS_TRANS), down: glx.program('down', FS_DOWN), up: glx.program('up', FS_UP), final: glx.program('final', FS_FINAL) };
+  const mips = []; let w = W, h = H;
+  for (let i = 0; i < 7; i++) { w = Math.max(2, Math.floor(w / 2)); h = Math.max(2, Math.floor(h / 2)); mips.push(glx.target(w, h)); }
+  const out8 = glx.target(W, H, { fmt: 'rgba8', filter: 'nearest' });
+  return {
+    P,
+    resolve(accum, target) { glx.draw(P.resolve, target, { uAccum: accum }); },
+    copy(tex, target, gain = 1, blend = null) { glx.draw(P.copy, target, { uTex: tex, uGain: gain }, { blend }); },
+    transition(a, b, target, k, type, center = [0.5, 0.5]) { glx.draw(P.trans, target, { uA: a, uB: b, uK: k, uType: type, uCenter: center }); },
+    // scene（HDR）→ 画面。grade は場面ごとの調整値。
+    finish(scene, overlayTex, time, g = {}) {
+      let src = scene;
+      mips.forEach((m, i) => { glx.draw(P.down, m, { uTex: src, uTexel: [1 / src.w, 1 / src.h], uFirst: i === 0 ? 1 : 0 }); src = m; });
+      for (let i = mips.length - 1; i > 0; i--) glx.draw(P.up, mips[i - 1], { uTex: mips[i], uTexel: [1 / mips[i].w, 1 / mips[i].h], uRadius: 1.0 }, { blend: 'add' });
+      glx.draw(P.final, out8, { uScene: scene, uBloom: mips[0], uOverlay: overlayTex, uTime: time, uRes: [W, H],
+        uExposure: g.exposure ?? 1.0, uBloomAmt: (g.bloom ?? 0.06) / mips.length * 2.0, uVignette: g.vignette ?? 0.35, uGrain: g.grain ?? 0.035, uCA: g.ca ?? 0.012,
+        uFade: g.fade ?? 1.0, uOvGlow: g.ovGlow ?? 0.12, uSat: g.sat ?? 1.05, uTM: g.tonemap ?? 1, uLift: g.lift || [0, 0, 0] });
+      return out8;
+    },
+  };
+}
+
+return { createPost };
+})();
+// ---- src/project/outo/scene_glsl.js
+__M["src/project/outo/scene_glsl.js"] = (function(){
+// 雲上の王都：形（距離関数）。島、段丘の街、外壁と稜堡、浮遊の底、王宮、金の環、浮き小島、飛行船。
+// 座標は y が上、島の中心が原点、1 単位 = 1 m。材質番号は M_*（小数部は個体差 0..0.85）。
+// map() が返すのは (距離, 材質)。材質 -1 は「ここまでは安全に進める」という目印で、面ではない。
+const SCENE_GLSL = `
+#define PI 3.14159265
+#define TAU 6.28318531
+float gT = 0.0;        // このサンプルの時刻（モーションブラー用に揺らす）
+float gLod = 0.0;      // 視点からの距離。遠い所の細部を省く
+bool gClamp = true;    // true：光線の歩みを区画の境で止める。false：法線と遮蔽用（本当の距離に近い値）
+
+#define M_GROUND 1.0
+#define M_WALL 2.0
+#define M_GOLD 3.0
+#define M_ROOFB 4.0
+#define M_ROOFR 5.0
+#define M_UNDER 6.0
+#define M_CRYSTAL 7.0
+#define M_LEAF 8.0
+#define M_WATER 9.0
+#define M_RIM 10.0
+#define M_MARBLE 11.0
+#define M_WINDOW 12.0
+#define M_HULL 13.0
+#define M_ROCK 14.0
+#define M_SAIL 15.0
+#define M_BRONZE 16.0
+#define M_TRUNK 17.0
+#define M_PALACE 18.0
+#define M_FLAG 19.0
+#define M_LAMP 20.0
+
+vec4 hash42(vec2 p){ vec4 p4 = fract(vec4(p.xyxy)*vec4(0.1031,0.1030,0.0973,0.1099)); p4 += dot(p4, p4.wzxy+33.33); return fract((p4.xxyz+p4.yzzw)*p4.zywx); }
+float sdBox(vec3 p, vec3 b){ vec3 q = abs(p)-b; return length(max(q,0.0))+min(max(q.x,max(q.y,q.z)),0.0); }
+float sdBox2(vec2 p, vec2 b){ vec2 q = abs(p)-b; return length(max(q,0.0))+min(max(q.x,q.y),0.0); }
+float sdRY(float r, float y, float R, float y0, float y1){ vec2 d = vec2(r-R, abs(y-0.5*(y0+y1))-0.5*(y1-y0)); return min(max(d.x,d.y),0.0)+length(max(d,0.0)); }
+float sdCylY(vec3 p, float R, float y0, float y1){ return sdRY(length(p.xz), p.y, R, y0, y1); }
+float sdAnnY(float r, float y, float R0, float R1, float y0, float y1){ vec2 d = vec2(abs(r-0.5*(R0+R1))-0.5*(R1-R0), abs(y-0.5*(y0+y1))-0.5*(y1-y0)); return min(max(d.x,d.y),0.0)+length(max(d,0.0)); }
+float sdTorus(vec3 p, float R, float r){ return length(vec2(length(p.xz)-R, p.y))-r; }
+float sdEll(vec3 p, vec3 r){ float k0 = length(p/r), k1 = length(p/(r*r)); return k0*(k0-1.0)/max(k1,1e-6); }
+float sdCapsule(vec3 p, vec3 a, vec3 b, float r){ vec3 pa = p-a, ba = b-a; float h = clamp(dot(pa,ba)/dot(ba,ba),0.0,1.0); return length(pa-ba*h)-r; }
+float sdCapCone(vec3 p, float h, float r1, float r2){
+  vec2 q = vec2(length(p.xz), p.y);
+  vec2 k1 = vec2(r2, h), k2 = vec2(r2-r1, 2.0*h);
+  vec2 ca = vec2(q.x-min(q.x, (q.y<0.0)?r1:r2), abs(q.y)-h);
+  vec2 cb = q-k1+k2*clamp(dot(k1-q,k2)/dot(k2,k2), 0.0, 1.0);
+  float s = (cb.x<0.0 && ca.y<0.0) ? -1.0 : 1.0;
+  return s*sqrt(min(dot(ca,ca), dot(cb,cb)));
+}
+float sdConeY(vec3 p, float y0, float y1, float r0, float r1){ return sdCapCone(p-vec3(0.0,0.5*(y0+y1),0.0), 0.5*(y1-y0), r0, r1); }
+float sdOcta(vec3 p, float s){ p = abs(p); return (p.x+p.y+p.z-s)*0.57735027; }
+float smin(float a, float b, float k){ float h = max(k-abs(a-b),0.0)/k; return min(a,b)-h*h*k*0.25; }
+vec2 opU(vec2 a, vec2 b){ return a.x < b.x ? a : b; }
+mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c,-s,s,c); }
+float dome(vec3 q, float R){ return max(length(q)-R, -q.y); }
+float onion(vec3 q, float R){ // 玉ねぎ形の屋根。高さは約 2.3R
+  float s = max(length(q-vec3(0.0,0.6*R,0.0))-R, -q.y);
+  return smin(s, sdConeY(q, 1.2*R, 2.3*R, 0.55*R, 0.03*R), 0.35*R);
+}
+// 角度方向に n 等分した区画の座標（x：接線方向、z：中心からの距離）
+vec3 polar(vec3 p, float r, float a, float n, out float ci){ float s = TAU/n; ci = floor(a/s+0.5); float da = a-ci*s; return vec3(r*sin(da), p.y, r*cos(da)); }
+
+float groundY(float r){ return r < 140.0 ? 105.0 : (r < 215.0 ? 70.0 : (r < 300.0 ? 38.0 : 8.0)); }
+
+// ---------------------------------------------------------------- 段丘の街（9 本の環）
+const int NB = 9;
+const float B_R0[9] = float[9](374.0, 344.0, 312.0, 270.0, 242.0, 222.0, 186.0, 150.0, 108.0);
+const float B_R1[9] = float[9](396.0, 366.0, 334.0, 294.0, 264.0, 238.0, 208.0, 178.0, 132.0);
+const float B_G[9]  = float[9](8.0, 8.0, 8.0, 38.0, 38.0, 38.0, 70.0, 70.0, 105.0);
+const float B_H0[9] = float[9](7.0, 8.0, 9.0, 9.0, 11.0, 6.0, 12.0, 8.0, 9.0);
+const float B_H1[9] = float[9](16.0, 19.0, 22.0, 22.0, 26.0, 12.0, 30.0, 16.0, 16.0);
+const float B_N[9]  = float[9](160.0, 140.0, 120.0, 96.0, 84.0, 88.0, 52.0, 52.0, 56.0);
+const float B_ST[9] = float[9](0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 2.0, 4.0);   // 0 町家 1 邸宅 2 庭園 3 神殿と塔 4 王宮の回廊
+const float B_C[9]  = float[9](43.0, 48.0, 53.0, 55.0, 61.0, 38.0, 71.0, 47.0, 41.0); // 地面から最も高い屋根の先まで
+
+float winShape(vec2 w){ // 上が半円の窓。幅 約1.05 m、高さ 約2.0 m
+  float b = sdBox2(w-vec2(0.0,-0.3), vec2(0.52,0.75));
+  float c = max(length(w-vec2(0.0,0.45))-0.52, -(w.y-0.45));
+  return min(b, c);
+}
+float windowRecess(vec3 q, float sx, float sz, float H, out float wh){
+  wh = 0.0;
+  float fl = 3.4, y0 = 2.9;
+  float kf = floor((H-y0-1.7)/fl);
+  if (kf < 0.0) return 1e5;
+  float fi = clamp(floor((q.y-y0)/fl+0.5), 0.0, kf);
+  float fy = q.y-y0-fl*fi;
+  float res = 1e5;
+  float kx = floor((sx-1.3)/2.7);
+  if (kx >= 0.0) {
+    float ix = clamp(floor(q.x/2.7+0.5), -kx, kx);
+    float rz = max(winShape(vec2(q.x-2.7*ix, fy)), (sz-0.35)-abs(q.z));
+    if (rz < res) { res = rz; wh = hash21(vec2(ix*7.0+sign(q.z)*3.0, fi)); }
+  }
+  float kz = floor((sz-1.3)/2.7);
+  if (kz >= 0.0) {
+    float iz = clamp(floor(q.z/2.7+0.5), -kz, kz);
+    float rx = max(winShape(vec2(q.z-2.7*iz, fy)), (sx-0.35)-abs(q.x));
+    if (rx < res) { res = rx; wh = hash21(vec2(iz*5.0+sign(q.x)*11.0, fi+17.0)); }
+  }
+  return res;
+}
+
+vec2 building(vec3 q, vec2 hw, vec4 h, vec4 h2, float H0, float H1, float st, float cid){
+  float sx = hw.x*(0.66+0.30*h.x);
+  float sz = hw.y*(0.60+0.36*h.y);
+  float H = H0+(H1-H0)*h.z*h.z;
+  float pT = st < 0.5 ? 0.12 : (st < 1.5 ? 0.08 : (st < 2.5 ? 0.04 : (st < 3.5 ? 0.30 : 0.10)));
+  float pD = pT + (st < 0.5 ? 0.16 : (st < 1.5 ? 0.38 : (st < 2.5 ? 0.50 : (st < 3.5 ? 0.40 : 0.45))));
+  float pH = pD + (st < 0.5 ? 0.38 : (st < 1.5 ? 0.22 : (st < 2.5 ? 0.10 : (st < 3.5 ? 0.12 : 0.15))));
+  float k = h.w;
+  float wid = M_WALL + 0.85*fract(cid*0.618+h2.x*3.7);
+  vec2 res;
+  if (k < pT) { // 円塔
+    float rt = min(sx, sz)*0.78, Ht = H*1.5+3.0;
+    res = vec2(sdCylY(q, rt, -2.0, Ht), wid);
+    res = opU(res, vec2(sdAnnY(length(q.xz), q.y, rt-0.3, rt+0.8, Ht-3.6, Ht-3.0), M_MARBLE));
+    res = opU(res, vec2(sdConeY(q, Ht, Ht+rt*2.6, rt+0.7, 0.12), h2.y > 0.5 ? M_GOLD : M_ROOFB));
+    return res;
+  }
+  float d = sdBox(q-vec3(0.0, H*0.5-1.0, 0.0), vec3(sx, H*0.5+1.0, sz));
+#if DETAIL > 0
+  if (gLod < 260.0) {
+    float wh; float rw = windowRecess(q, sx, sz, H, wh);
+    if (-rw > d) { d = -rw; wid = M_WINDOW + 0.85*wh; }
+  }
+#endif
+  res = vec2(d, wid);
+  res = opU(res, vec2(sdBox(q-vec3(0.0, H+0.2, 0.0), vec3(sx+0.45, 0.32, sz+0.45)), M_MARBLE));
+  if (k < pD) { // ドーム（金か瑠璃）
+    float rr = min(sx, sz)*0.80;
+    vec3 dq = q-vec3(0.0, H+0.5, 0.0);
+    res = opU(res, vec2(sdCylY(dq, rr, 0.0, 2.2), M_MARBLE));
+    float dm = (h2.z < 0.5) ? onion(dq-vec3(0.0,2.2,0.0), rr*0.92) : dome(dq-vec3(0.0,2.2,0.0), rr);
+    res = opU(res, vec2(dm, h2.y < 0.62 ? M_GOLD : M_ROOFB));
+  } else if (k < pH) { // 寄棟屋根
+    float ex = sx+0.6, ez = sz+0.6, rh = min(ex, ez)*0.8;
+    vec3 rq = q-vec3(0.0, H+0.5, 0.0);
+    float p1 = dot(vec2(abs(rq.x)-ex, rq.y), normalize(vec2(rh, ex)));
+    float p2 = dot(vec2(abs(rq.z)-ez, rq.y), normalize(vec2(rh, ez)));
+    res = opU(res, vec2(max(max(p1, p2), -rq.y), h2.y < 0.5 ? M_ROOFR : M_ROOFB));
+  } else { // 平屋根と小さな東屋
+    vec3 tq = q-vec3(0.0, H+0.52, 0.0);
+    float par = max(sdBox(tq-vec3(0.0,0.45,0.0), vec3(sx,0.45,sz)), -sdBox(tq-vec3(0.0,0.8,0.0), vec3(sx-0.4,1.0,sz-0.4)));
+    res = opU(res, vec2(par, M_MARBLE));
+#if DETAIL > 0
+    if (gLod < 420.0) {
+      vec2 lim = max(vec2(sx-2.0, sz-2.0), 0.0);
+      vec2 off = clamp((h2.zw-0.5)*2.0*lim, -lim, lim);
+      vec3 cq = tq-vec3(off.x, 0.0, off.y);
+      vec3 cc = vec3(abs(cq.x)-1.2, cq.y, abs(cq.z)-1.2);
+      res = opU(res, vec2(min(sdCylY(cc, 0.2, 0.0, 2.4), sdBox(cq-vec3(0.0,2.55,0.0), vec3(1.6,0.16,1.6))), M_MARBLE));
+      res = opU(res, vec2(dome(cq-vec3(0.0,2.7,0.0), 1.3), h2.x < 0.5 ? M_GOLD : M_MARBLE));
+    }
+#endif
+  }
+  return res;
+}
+
+vec2 treeCell(vec3 q, vec2 hw, vec4 h, vec4 h2){
+  vec2 res = vec2(1e5, -1.0);
+  for (int i=0;i<2;i++){
+    float fi = float(i);
+    vec2 o2 = vec2((fi-0.5)*hw.x*0.9, (fract(h.y*3.1+fi*0.37)-0.5)*hw.y*1.1);
+    float sc = 0.8+0.5*fract(h.z*5.3+fi*0.71);
+    vec3 tq = q-vec3(o2.x, 0.0, o2.y);
+    bool cyp = fract(h2.w*3.7+fi*0.5) < 0.35;
+    float trunk = sdCylY(tq, 0.32*sc, -0.5, 4.5*sc);
+    float can = cyp ? sdEll(tq-vec3(0.0,7.0*sc,0.0), vec3(1.9,6.0,1.9)*sc) : sdEll(tq-vec3(0.0,6.4*sc,0.0), vec3(3.8,3.1,3.8)*sc);
+#if DETAIL > 0
+    if (gLod < 180.0) can = (can + 0.22*sin(tq.x*2.1)*sin(tq.y*2.3+1.0)*sin(tq.z*1.9))*0.75;
+#endif
+    res = opU(res, vec2(trunk, M_TRUNK));
+    res = opU(res, vec2(can, M_LEAF + 0.85*fract(h2.x+fi*0.37)));
+  }
+  return res;
+}
+
+vec2 bandCell(vec3 p, float r, float a, int b){
+  float n = B_N[b], s = TAU/n;
+  float ci = floor(a/s+0.5), da = a-ci*s;
+  float rc = 0.5*(B_R0[b]+B_R1[b]);
+  vec3 q = vec3(r*sin(da), p.y-B_G[b], r*cos(da)-rc);
+  float edge = r*sin(max(0.5*s-abs(da), 0.0))+0.35;
+  float cid = mod(ci, n), fb = float(b);
+  vec4 h = hash42(vec2(cid*1.37+fb*91.7, fb*13.1+0.5));
+  vec4 h2 = hash42(vec2(cid*2.11+fb*37.3+7.0, fb*5.7+3.3));
+  vec2 res = vec2(gClamp ? edge : 1e5, -1.0);
+  float dav = abs(mod(ci*s+PI*0.125, PI*0.25)-PI*0.125)*rc;   // 大通り（45 度ごと）からの距離
+  if (dav < 12.0) return res;
+  float st = B_ST[b];
+  if (st < 0.5 && mod(cid, 9.0) == 4.0) return res;            // 路地
+  vec2 hw = vec2(0.5*rc*s-1.1, 0.5*(B_R1[b]-B_R0[b])-0.8);
+  float pTree = st < 0.5 ? 0.06 : (st < 1.5 ? 0.12 : (st < 2.5 ? 0.6 : (st < 3.5 ? 0.15 : 0.2)));
+  vec2 bd = (h2.w < pTree) ? treeCell(q, hw, h, h2) : building(q, hw, h, h2, B_H0[b], B_H1[b], st, cid);
+  if (bd.x < res.x) res = bd;
+  return res;
+}
+
+vec2 mapTown(vec3 p, float r, float a){
+  vec2 res = vec2(1e5, -1.0);
+  for (int b=0;b<NB;b++){
+    float g = B_G[b], ceilY = g+B_C[b];
+    float dr = max(B_R0[b]-r, r-B_R1[b]);
+    float dy = max(g-1.0-p.y, p.y-ceilY);
+    if (dr > 0.0 || dy > 0.0) {
+      float reg = length(max(vec2(dr, dy), 0.0));
+      if (gClamp || reg > 30.0) { if (reg < res.x) res = vec2(reg, -1.0); continue; }
+    }
+    res = opU(res, bandCell(p, r, a, b));
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------- 段丘の本体、水路、欄干、大階段
+vec2 mapTerr(vec3 p, float r, float a, float xav){
+  float d = sdRY(r, p.y, 420.0, -60.0, 8.0);
+  d = min(d, sdRY(r, p.y, 300.0, -60.0, 38.0));
+  d = min(d, sdRY(r, p.y, 215.0, -60.0, 70.0));
+  d = min(d, sdRY(r, p.y, 140.0, -60.0, 105.0));
+  float cn = min(sdAnnY(r, p.y, 301.5, 307.5, 6.0, 12.0), min(sdAnnY(r, p.y, 216.5, 221.5, 36.0, 42.0), sdAnnY(r, p.y, 141.5, 146.5, 68.0, 74.0)));
+  cn = min(cn, max(sdAnnY(r, p.y, 95.0, 105.0, 103.5, 109.0), 7.5-abs(xav)));
+  d = max(d, -cn);
+  vec2 res = vec2(d, M_GROUND);
+  float w = min(sdAnnY(r, p.y, 301.5, 307.5, 6.0, 7.0), min(sdAnnY(r, p.y, 216.5, 221.5, 36.0, 37.0), sdAnnY(r, p.y, 141.5, 146.5, 68.0, 69.0)));
+  w = min(w, max(sdAnnY(r, p.y, 95.0, 105.0, 103.5, 104.3), 7.5-abs(xav)));
+  res = opU(res, vec2(w, M_WATER));
+  // 段丘の縁の欄干：近くでは手すりと 0.55 m おきの小柱、遠くでは一枚の壁
+  float Rp = r > 256.95 ? 299.45 : (r > 176.95 ? 214.45 : 139.45);
+  float gp = r > 256.95 ? 38.0 : (r > 176.95 ? 70.0 : 105.0);
+  float par;
+  if (gLod < 240.0 && abs(r-Rp) < 3.0) {
+    float rail = min(sdAnnY(r, p.y, Rp-0.42, Rp+0.42, gp+1.12, gp+1.32), sdAnnY(r, p.y, Rp-0.5, Rp+0.5, gp, gp+0.2));
+    float ci; vec3 bq = polar(p, r, a, floor(TAU*Rp/0.55), ci); bq.z -= Rp; bq.y -= gp;
+    par = min(rail, sdCylY(bq, 0.11+0.05*cos(bq.y*5.5), 0.15, 1.15)*0.8);
+  } else par = sdAnnY(r, p.y, Rp-0.55, Rp+0.55, gp, gp+1.3);
+  par = max(par, 8.2-abs(xav));
+  res = opU(res, vec2(par, M_MARBLE));
+  return res;
+}
+vec2 mapStairs(vec3 p, float x, float z){
+  if (abs(x) > 9.5) return vec2(abs(x)-8.5, -1.0);
+  vec2 res = vec2(1e5, -1.0);
+  for (int i=0;i<3;i++){
+    float Rw = i==0 ? 300.0 : (i==1 ? 215.0 : 140.0);
+    float g0 = i==0 ? 8.0 : (i==1 ? 38.0 : 70.0);
+    float g1 = i==0 ? 38.0 : (i==1 ? 70.0 : 105.0);
+    float L = (g1-g0)*1.7, zz = z-Rw;
+    float u = clamp(zz/L, 0.0, 1.0);
+    float N = floor((g1-g0)/0.5);
+    float ys = g0+(g1-g0)*ceil((1.0-u)*N)/N;
+    float box = sdBox(vec3(x, p.y-0.5*(g0+g1), zz-0.5*L), vec3(7.0, 0.5*(g1-g0)+0.01, 0.5*L));
+    res = opU(res, vec2(max(box, (p.y-ys)*0.55), M_MARBLE));
+    float sw = max(sdBox(vec3(abs(x)-7.6, p.y-0.5*(g0+g1), zz-0.5*L), vec3(0.6, 0.5*(g1-g0)+1.2, 0.5*L)), (p.y-(g0+(g1-g0)*(1.0-u)+1.2))*0.7);
+    res = opU(res, vec2(sw, M_MARBLE));
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------- 外壁と稜堡（36 基、金の玉ねぎ屋根）、滝の口
+float fallIndex(float ci){ float k = ceil(ci/3.6-1e-3); return (k < 10.0 && floor(k*3.6+1e-3) == ci) ? k : -1.0; }
+vec2 mapRim(vec3 p, float r, float a){
+  float bat = max(0.0, -p.y)*0.07;
+  float wall = sdAnnY(r, p.y, 402.0, 421.0+bat, -78.0, 26.0)*0.97;
+  // 滝の口：稜堡の間のアーチ
+  float ci; vec3 q = polar(p, r, a-TAU/72.0, 36.0, ci);
+  if (fallIndex(mod(ci, 36.0)) >= 0.0) {
+    vec3 wq = q-vec3(0.0, 0.0, 415.0);
+    float arch = min(sdBox(wq-vec3(0.0,12.0,0.0), vec3(5.0,5.0,12.0)), length(wq.xy-vec2(0.0,17.0))-5.0);
+    arch = max(arch, -(wq.y-7.5));
+    wall = max(wall, -arch);
+  }
+  { float ca; vec3 aq = polar(p, r, a, 108.0, ca);
+    float zf = aq.z-(421.0+bat);
+    float arch2 = min(sdBox2(vec2(aq.x, aq.y+29.0), vec2(5.2, 27.0)), length(vec2(aq.x, aq.y+2.0))-5.2);
+    wall = max(wall, -max(arch2, -zf-1.6)); }
+  vec2 res = vec2(wall, M_RIM);
+  res = opU(res, vec2(sdAnnY(r, p.y, 418.0, 424.2, 6.0, 7.8), M_MARBLE));
+  { float cm; vec3 mq = polar(p, r, a, 400.0, cm);
+    res = opU(res, vec2(sdBox(mq-vec3(0.0, 27.5, 419.3), vec3(1.55,1.5,1.2)), M_RIM)); }
+  { float ct; vec3 tq = polar(p, r, a, 36.0, ct); tq.z -= 422.0;
+    float rq = length(tq.xz);
+    float tw = min(sdRY(rq, tq.y, 11.0, -30.0, 40.0), sdConeY(tq, -52.0, -30.0, 4.0, 11.0));
+    res = opU(res, vec2(tw, M_RIM));
+    res = opU(res, vec2(min(length(tq-vec3(0.0,-54.0,0.0))-3.4, sdAnnY(rq, tq.y, 10.5, 11.8, -24.0, -22.0)), M_GOLD));
+    res = opU(res, vec2(sdAnnY(rq, tq.y, 10.0, 12.4, 35.5, 38.0), M_MARBLE));
+    res = opU(res, vec2(onion(tq-vec3(0.0,38.0,0.0), 9.0), M_GOLD));
+    res = opU(res, vec2(sdCylY(tq, 0.18, 56.0, 72.0), M_GOLD));
+    { vec3 fq = tq-vec3(0.0,70.2,0.0); float u = clamp(fq.x, 0.0, 12.0);
+      fq.z -= sin(u*0.45-gT*3.6+ct)*0.10*u; fq.y -= sin(u*0.3-gT*2.4)*0.04*u-0.06*u;
+      res = opU(res, vec2(sdBox(fq-vec3(6.0,0.0,0.0), vec3(6.0, 1.3*(1.0-u/14.0), 0.08))*0.5, M_FLAG+0.84*fract(ct*0.37))); } }
+  return res;
+}
+
+// ---------------------------------------------------------------- 浮遊の底：鉢、張り出し、吊り尖塔、浮遊結晶
+vec2 mapUnder(vec3 p, float r, float a){
+  float bowl = max(sdEll(p-vec3(0.0,-40.0,0.0), vec3(418.0,292.0,418.0)), p.y+40.0);
+  { float s = TAU/48.0, da = a-floor(a/s+0.5)*s; bowl -= 1.6*smoothstep(2.2, 0.4, abs(da)*r)*step(p.y, -60.0); }
+  vec2 res = vec2(bowl, M_UNDER);
+  float k = clamp(floor((-110.0-p.y)/44.0+0.5), 0.0, 4.0);
+  float yk = -110.0-44.0*k;
+  float e = (yk+40.0)/292.0, Rk = 418.0*sqrt(max(1.0-e*e, 0.0))+9.0;
+  res = opU(res, vec2(sdAnnY(r, p.y, Rk-40.0, Rk, yk-2.5, yk+2.5), M_BRONZE));
+  if (mod(k, 2.0) < 0.5) {
+    float n = k < 0.5 ? 30.0 : (k < 2.5 ? 22.0 : 14.0), L = 34.0+12.0*k, ci;
+    vec3 q = polar(p, r, a, n, ci); q.y -= yk; q.z -= Rk-6.0;
+    res = opU(res, vec2(sdConeY(q, -L, -1.0, 0.2, 4.6), M_UNDER));
+    res = opU(res, vec2(sdOcta(q-vec3(0.0,-L-2.0,0.0), 2.4), M_CRYSTAL));
+  }
+  if (p.y < -290.0) {
+    vec3 c = p-vec3(0.0,-330.0,0.0);
+    res = opU(res, vec2(sdTorus(c, 58.0, 7.0), M_BRONZE));
+    vec3 cq = p-vec3(0.0,-402.0,0.0);
+    cq.xz = rot(gT*0.05)*cq.xz;
+    res = opU(res, vec2(sdOcta(cq*vec3(1.0,0.42,1.0), 30.0)*0.42, M_CRYSTAL));
+    vec3 aq = vec3(abs(c.x), c.y, abs(c.z));
+    res = opU(res, vec2(sdCapsule(aq, vec3(41.0,0.0,41.0), vec3(13.0,-70.0,13.0), 2.4), M_BRONZE));
+    vec3 r1 = cq; r1.xy = rot(0.45)*r1.xy; r1.xz = rot(gT*0.11)*r1.xz;
+    vec3 r2 = cq; r2.zy = rot(0.85)*r2.zy; r2.xz = rot(-gT*0.08+1.0)*r2.xz;
+    res = opU(res, vec2(min(sdTorus(r1, 56.0, 1.8), sdTorus(r2, 70.0, 1.6)), M_GOLD));
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------- 王宮（基壇 y=105）
+vec2 mapPalace(vec3 p, float r, float a){
+  vec3 q = p-vec3(0.0,105.0,0.0);
+  float y = q.y;
+  vec2 res = vec2(min(sdRY(r, y, 92.0, -2.0, 6.0), sdRY(r, y, 76.0, -2.0, 15.0)), M_MARBLE);
+  float ci;
+  { vec3 cq = polar(q, r, a, 64.0, ci); cq.z -= 86.0; res = opU(res, vec2(sdCylY(cq, 0.9, 6.0, 13.5), M_MARBLE)); }
+  res = opU(res, vec2(sdAnnY(r, y, 79.0, 89.5, 13.5, 15.5), M_GOLD));
+  // 本丸の塔。窓は 28 列 × 5 段の縦長アーチ
+  float keep = sdRY(r, y, 44.0, 14.0, 100.0);
+#if DETAIL > 0
+  if (gLod < 700.0) {
+    vec3 wq = polar(q, r, a, 28.0, ci); wq.z -= 44.0;
+    float fi = clamp(floor((y-22.0)/15.0+0.5), 0.0, 4.0);
+    float wy = y-22.0-15.0*fi;
+    float ws = max(min(sdBox2(vec2(wq.x, wy+0.8), vec2(1.5,3.4)), length(vec2(wq.x, wy-2.6))-1.5), -wq.z-1.3);
+    if (-ws > keep) { keep = -ws; res = opU(res, vec2(keep, M_WINDOW + 0.85*hash21(vec2(mod(ci,28.0), fi)))); }
+    else res = opU(res, vec2(keep, M_PALACE));
+  } else res = opU(res, vec2(keep, M_PALACE));
+#else
+  res = opU(res, vec2(keep, M_PALACE));
+#endif
+  res = opU(res, vec2(min(sdAnnY(r, y, 43.0, 48.0, 44.0, 45.5), sdAnnY(r, y, 43.0, 47.0, 74.0, 75.5)), M_MARBLE));
+  { vec3 lq = polar(q, r, a+TAU/56.0, 28.0, ci); lq.z -= 44.2;
+    res = opU(res, vec2(sdBox(lq-vec3(0.0,57.0,0.0), vec3(0.75,43.0,0.9)), M_MARBLE));
+    vec3 pq = polar(q, r, a+TAU/32.0, 16.0, ci); pq.z -= 41.5;
+    res = opU(res, vec2(sdConeY(pq, 100.0, 114.0, 1.5, 0.1), M_GOLD)); }
+  res = opU(res, vec2(sdRY(r, y, 37.0, 100.0, 118.0), M_PALACE));
+  res = opU(res, vec2(sdAnnY(r, y, 36.0, 40.5, 117.0, 119.0), M_GOLD));
+  res = opU(res, vec2(sdRY(r, y, 29.0, 118.0, 131.0), M_MARBLE));
+  { vec3 cq = polar(q, r, a, 32.0, ci); cq.z -= 32.0; res = opU(res, vec2(sdCylY(cq, 0.8, 119.0, 130.0), M_MARBLE)); }
+  res = opU(res, vec2(sdAnnY(r, y, 28.0, 34.0, 130.0, 132.0), M_GOLD));
+  { vec3 gq = polar(q, r, a+TAU/48.0, 24.0, ci); gq.z -= 33.3; res = opU(res, vec2(sdOcta(gq-vec3(0.0,131.0,0.0), 1.15), M_CRYSTAL)); }
+  { vec3 oq = polar(q, r, a+PI*0.125, 8.0, ci); oq.z -= 100.0;
+    float hs = mix(0.95, 0.62, clamp(oq.y/18.0, 0.0, 1.0));
+    res = opU(res, vec2(sdBox(oq-vec3(0.0,8.75,0.0), vec3(hs,9.25,hs))*0.9, M_MARBLE));
+    res = opU(res, vec2(max(max(abs(oq.x), abs(oq.z))-0.62*(1.0-(oq.y-18.0)/2.6), max(18.0-oq.y, oq.y-20.6))*0.7, M_GOLD)); }
+  { float s = TAU/24.0, da = a-floor(a/s+0.5)*s; float rib = smoothstep(0.03, 0.0, abs(da))*0.7;
+    vec3 dq = q-vec3(0.0,132.0,0.0);
+    res = opU(res, vec2(max(length(dq*vec3(1.0,0.92,1.0))-(30.0+rib), -dq.y)*0.95, M_GOLD)); }
+  res = opU(res, vec2(sdRY(r, y, 5.5, 158.0, 170.0), M_MARBLE));
+  res = opU(res, vec2(dome(q-vec3(0.0,170.0,0.0), 5.8), M_GOLD));
+  res = opU(res, vec2(sdConeY(q, 175.0, 222.0, 2.6, 0.2), M_GOLD));
+  res = opU(res, vec2(sdOcta((q-vec3(0.0,231.0,0.0))*vec3(1.0,0.55,1.0), 5.0)*0.55, M_CRYSTAL));
+  // 四隅の大塔と、本丸へ渡る橋
+  { vec3 tq = polar(q, r, a+PI*0.25, 4.0, ci); tq.z -= 60.0;
+    float rq = length(tq.xz);
+    res = opU(res, vec2(sdRY(rq, tq.y, 10.0, 14.0, 112.0), M_PALACE));
+    res = opU(res, vec2(min(sdAnnY(rq, tq.y, 9.0, 12.5, 104.0, 106.5), sdAnnY(rq, tq.y, 9.0, 12.0, 62.0, 63.5)), M_GOLD));
+    res = opU(res, vec2(sdRY(rq, tq.y, 8.0, 112.0, 118.0), M_MARBLE));
+    res = opU(res, vec2(onion(tq-vec3(0.0,118.0,0.0), 8.5), M_GOLD));
+    res = opU(res, vec2(sdCylY(tq, 0.25, 136.0, 150.0), M_GOLD));
+    { vec3 fq = tq-vec3(0.0,148.0,0.0); float u = clamp(-fq.x, 0.0, 22.0);
+      fq.z -= sin(u*0.32-gT*3.2)*0.12*u; fq.y -= sin(u*0.21-gT*2.1)*0.05*u-0.08*u;
+      float fw = 1.8*(1.0-u/26.0);
+      res = opU(res, vec2(sdBox(fq+vec3(11.0,0.0,0.0), vec3(11.0, fw, 0.12))*0.5, M_FLAG + (mod(ci, 2.0) < 0.5 ? 0.1 : 0.8))); }
+    float br = sdBox(tq-vec3(0.0,79.0,-12.5), vec3(2.8,1.6,5.0));
+    br = max(br, -(length(tq.yz-vec2(73.0,-12.5))-4.2));
+    res = opU(res, vec2(br, M_MARBLE)); }
+  // 基壇の縁の 8 本の細塔
+  { vec3 mq = polar(q, r, a+PI*0.125, 8.0, ci); mq.z -= 88.0;
+    float rq = length(mq.xz);
+    res = opU(res, vec2(sdRY(rq, mq.y, 2.8, 6.0, 52.0), M_MARBLE));
+    res = opU(res, vec2(sdAnnY(rq, mq.y, 2.0, 3.8, 40.0, 41.2), M_GOLD));
+    res = opU(res, vec2(onion(mq-vec3(0.0,52.0,0.0), 3.2), M_GOLD)); }
+  return res;
+}
+
+// 王宮を巡る 3 本の金の環。宝玉が光る
+vec2 mapRings(vec3 p){
+  vec3 q = p-vec3(0.0,262.0,0.0);
+  vec2 res = vec2(1e5, -1.0);
+  for (int i=0;i<3;i++){
+    float fi = float(i), R = 66.0+21.0*fi;
+    vec3 rq = q;
+    rq.xz = rot(gT*(0.045+0.02*fi)*(i==1 ? -1.0 : 1.0)+fi*2.1)*rq.xz;
+    rq.yz = rot(0.30+0.22*fi)*rq.yz;
+    float rr = length(rq.xz);
+    float band = sdBox2(vec2(rr-R, rq.y), vec2(0.4, 2.1))-0.12;
+    float rail = length(vec2(rr-(R-2.6), rq.y))-0.45;
+    res = opU(res, vec2(min(band, rail), M_GOLD));
+    float cj; vec3 jq = polar(rq, rr, atan(rq.z, rq.x)+gT*0.06*(1.0+fi), 24.0, cj); jq.z -= R+0.9;
+    res = opU(res, vec2(sdOcta(jq, 1.5), M_CRYSTAL));
+  }
+  return res;
+}
+
+// 街灯：環状の通りに 18 m おき。夜の光（cityLight）と同じ位置に立てる
+const float RSL[8] = float[8](399.0, 370.0, 339.0, 309.8, 267.0, 240.0, 182.0, 135.0);
+vec2 mapLamps(vec3 p, float r, float a){
+  float best = 1e5, rs = 0.0;
+  for (int i=0;i<8;i++){ float d = abs(r-RSL[i]); if (d < best) { best = d; rs = RSL[i]; } }
+  float gy = groundY(rs-0.5);
+  float reg = max(best-0.9, max(gy-0.5-p.y, p.y-(gy+5.6)));
+  if (reg > (gClamp ? 2.0 : 30.0)) return vec2(reg, -1.0);
+  float nl = floor(TAU*rs/18.0), ci; vec3 q = polar(p, r, a, nl, ci); q.z -= rs; q.y -= gy;
+  vec2 res = vec2(sdCylY(q, 0.11, -0.2, 4.6), M_BRONZE);
+  res = opU(res, vec2(length(q-vec3(0.0,4.95,0.0))-0.36, M_LAMP));
+  res = opU(res, vec2(dome(q-vec3(0.0,5.22,0.0), 0.3), M_GOLD));
+  return res;
+}
+
+// 段丘の縁に並ぶ糸杉の列
+vec2 mapCypress(vec3 p, float r, float a){
+  float Rr = r > 253.8 ? 296.6 : (r > 173.3 ? 211.0 : 135.6);
+  float g = Rr > 250.0 ? 38.0 : (Rr > 170.0 ? 70.0 : 105.0);
+  float reg = max(abs(r-Rr)-2.6, max(g-0.5-p.y, p.y-(g+12.5)));
+  if (reg > (gClamp ? 2.0 : 30.0)) return vec2(reg, -1.0);
+  float n = floor(TAU*Rr/10.0), ci;
+  vec3 q = polar(p, r, a, n, ci); q.z -= Rr; q.y -= g;
+  if (abs(mod(ci*TAU/n+PI*0.125, PI*0.25)-PI*0.125)*Rr < 11.0) return vec2(max(reg, 0.6), -1.0);
+  return opU(vec2(sdCylY(q, 0.25, -0.5, 1.6), M_TRUNK), vec2(sdEll(q-vec3(0.0,6.3,0.0), vec3(1.5,5.0,1.5)), M_LEAF+0.25));
+}
+
+// ---------------------------------------------------------------- 浮き小島（7 つ）。島の周りをゆっくり巡る
+const vec4 ISL[7] = vec4[7](vec4(640.0,-1.95,60.0,1.0), vec4(720.0,-1.10,-40.0,0.72), vec4(860.0,-0.35,120.0,1.15),
+  vec4(660.0,0.55,-10.0,0.8), vec4(780.0,1.45,80.0,1.05), vec4(920.0,2.40,-70.0,0.9), vec4(600.0,3.05,150.0,0.62));
+vec4 isletState(int i){ vec4 c = ISL[i]; float an = c.y+gT*0.0035; return vec4(c.x*cos(an), c.z+4.0*sin(gT*0.25+float(i)*1.7), c.x*sin(an), c.w); }
+vec2 islet(vec3 q, float s, float seed){
+  q /= s;
+  float r = length(q.xz), a = atan(q.z, q.x);
+  float ridge = 1.5*sin(a*7.0+seed*3.0)+0.8*sin(a*13.0+seed);
+  float d = min(sdRY(r, q.y, 30.0+ridge*0.3, -10.0, 0.0), sdConeY(q, -75.0, -8.0, 2.5, 31.0+ridge)*0.85);
+  float ck; vec3 sq = polar(q, r, a+seed, 5.0, ck); sq.z -= 18.0;
+  d = min(d, sdConeY(sq, -46.0-9.0*fract(ck*0.37+seed*0.21), -6.0, 1.2, 9.5)*0.85);
+  vec2 res = vec2(d, M_ROCK);
+  float ci; vec3 cq = polar(q, r, a, 10.0, ci); cq.z -= 12.0;
+  res = opU(res, vec2(min(sdRY(r, q.y, 15.0, 0.0, 1.4), min(sdCylY(cq, 0.75, 1.4, 11.0), sdRY(r, q.y, 13.6, 11.0, 12.6))), M_MARBLE));
+  res = opU(res, vec2(dome(q-vec3(0.0,12.6,0.0), 11.0), M_GOLD));
+  for (int k=0;k<3;k++){ float ak = seed*2.0+float(k)*2.1;
+    vec3 tq = q-vec3(22.0*cos(ak), 0.0, 22.0*sin(ak));
+    res = opU(res, vec2(sdEll(tq-vec3(0.0,5.0+float(k),0.0), vec3(3.4,3.0+float(k),3.4)), M_LEAF+0.2+0.2*float(k))); }
+  res = opU(res, vec2(sdOcta((q-vec3(0.0,-79.0,0.0))*vec3(1.0,0.5,1.0), 4.0)*0.5, M_CRYSTAL));
+  res.x *= s;
+  return res;
+}
+
+// ---------------------------------------------------------------- 王家の飛行船（4 隻）。羽ばたく翼
+const vec4 SHP[4] = vec4[4](vec4(540.0,-1.35,70.0,0.018), vec4(650.0,0.40,140.0,-0.015), vec4(780.0,2.20,20.0,0.012), vec4(470.0,-2.80,190.0,-0.021));
+vec3 shipPos(int i, out vec3 fw){ vec4 c = SHP[i]; float an = c.y+c.w*gT; fw = sign(c.w)*vec3(-sin(an), 0.0, cos(an)); return vec3(c.x*cos(an), c.z+3.0*sin(gT*0.3+float(i)), c.x*sin(an)); }
+vec2 ship(vec3 q){
+  float hull = max(sdEll(q, vec3(8.5,7.5,38.0)), q.y-2.2);
+  vec2 res = vec2(hull, M_HULL);
+  res = opU(res, vec2(max(abs(sdEll(q, vec3(8.7,7.7,38.3)))-0.25, abs(q.y-1.4)-0.55), M_GOLD));
+  res = opU(res, vec2(max(sdBox(q-vec3(0.0,-7.0,-2.0), vec3(0.5,3.5,24.0)), sdEll(q-vec3(0.0,-3.0,-2.0), vec3(3.0,9.0,30.0))), M_GOLD));
+  res = opU(res, vec2(min(sdBox(q-vec3(0.0,5.5,-20.0), vec3(5.0,3.5,8.0)), sdBox(q-vec3(0.0,4.0,12.0), vec3(3.5,2.0,5.0))), M_PALACE));
+  res = opU(res, vec2(onion(q-vec3(0.0,9.0,-20.0), 3.8), M_GOLD));
+  vec3 w = q; w.x = abs(w.x); w -= vec3(6.0,3.0,2.0);
+  w.xy = rot(-(0.16*sin(gT*1.4)+0.10))*w.xy;
+  res = opU(res, vec2(sdEll(w-vec3(17.0,0.0,0.0), vec3(17.0,0.35,8.5))*0.9, M_SAIL));
+  res = opU(res, vec2(sdCapsule(w, vec3(0.0), vec3(33.0,0.0,-3.0), 0.45), M_GOLD));
+  res = opU(res, vec2(sdEll(q-vec3(0.0,2.0,-38.0), vec3(0.4,7.0,6.0)), M_SAIL));
+  res = opU(res, vec2(sdCapsule(q, vec3(0.0,0.5,34.0), vec3(0.0,3.0,50.0), 0.6), M_GOLD));
+  return res;
+}
+
+// ---------------------------------------------------------------- 全体
+vec2 mapIsland(vec3 p){
+  float r = length(p.xz), a = atan(p.z, p.x);
+  float rt = gClamp ? 2.0 : 30.0;   // 区域の外ならその距離だけ返す閾値
+  float dav = mod(a+PI*0.125, PI*0.25)-PI*0.125;
+  float xav = r*sin(dav), zav = r*cos(dav);
+  vec2 res = mapTerr(p, r, a, xav);
+  if (p.y > 0.0 && r < 360.0) res = opU(res, mapStairs(p, xav, zav)); else res = opU(res, vec2(max(-p.y, r-360.0)+0.5, -1.0));
+  { float reg = max(398.0-r, max(-80.0-p.y, p.y-74.0)); res = opU(res, reg < rt ? mapRim(p, r, a) : vec2(reg, -1.0)); }
+  { float reg = p.y+40.0; res = opU(res, reg < rt ? mapUnder(p, r, a) : vec2(reg, -1.0)); }
+  res = opU(res, mapTown(p, r, a));
+  if (p.y > 2.0 && r < 403.0) res = opU(res, mapLamps(p, r, a)); else res = opU(res, vec2(max(2.0-p.y, r-403.0)+0.5, -1.0));
+  if (p.y > 30.0 && r < 305.0) res = opU(res, mapCypress(p, r, a)); else res = opU(res, vec2(max(30.0-p.y, r-305.0)+0.5, -1.0));
+  { float reg = max(r-102.0, max(100.0-p.y, p.y-345.0)); res = opU(res, reg < rt ? mapPalace(p, r, a) : vec2(reg, -1.0)); }
+  { float reg = length(p-vec3(0.0,262.0,0.0))-125.0; res = opU(res, reg < rt ? mapRings(p) : vec2(reg, -1.0)); }
+  return res;
+}
+vec2 map(vec3 p){
+  float rt = gClamp ? 4.0 : 30.0;
+  float bI = max(length(p.xz)-445.0, max(-480.0-p.y, p.y-352.0));
+  vec2 res = bI < rt ? mapIsland(p) : vec2(bI, -1.0);
+  for (int i=0;i<7;i++){
+    vec4 s = isletState(i); vec3 q = p-s.xyz;
+    float b = length(q+vec3(0.0,30.0*s.w,0.0))-66.0*s.w;
+    res = opU(res, b < rt ? islet(q, s.w, float(i)) : vec2(b, -1.0));
+  }
+  for (int i=0;i<4;i++){
+    vec3 fw; vec3 c = shipPos(i, fw); vec3 q = p-c;
+    float b = length(q)-56.0;
+    if (b < rt) { vec3 rgt = vec3(fw.z, 0.0, -fw.x); res = opU(res, ship(vec3(dot(q, rgt), q.y, dot(q, fw)))); }
+    else res = opU(res, vec2(b, -1.0));
+  }
+  return res;
+}
+`;
+
+return { SCENE_GLSL };
+})();
+// ---- src/project/outo/shade_glsl.js
+__M["src/project/outo/shade_glsl.js"] = (function(){
+// 雲上の王都：光。材質、日光と影、空の光、夜の街明かり、反射、雲海、滝、灯籠、空（太陽・月・星・巻雲）。
+// SCENE_GLSL（形）のあとに連結する。品質は #define（PSTEPS など）で切り替える。
+const SHADE_GLSL = `
+// ---------------------------------------------------------------- 空の表（正距円筒。地平線の近くを細かく）
+vec2 uvFromDir(vec3 d){
+  float az = atan(d.z, d.x), el = asin(clamp(d.y, -1.0, 1.0));
+  float s = sign(el)*sqrt(abs(el)/(PI*0.5));
+  return vec2(az/TAU+0.5, s*0.5+0.5);
+}
+vec3 skyTex(vec3 d, float lod){ return textureLod(uSky, uvFromDir(d), lod).rgb; }
+
+// ---------------------------------------------------------------- 材質
+struct Mat { vec3 alb; float rough; float metal; vec3 emi; float trans; };
+float lightOn(vec3 p){ return uNight*smoothstep(uWave+25.0, uWave-25.0, length(p.xz)); }
+vec3 winGlow(float wh){
+  if (wh > 0.80) return vec3(0.0);
+  if (wh < 0.11) return vec3(0.42, 0.78, 1.0)*3.0;
+  return vec3(1.0, 0.56, 0.24)*(2.0+3.0*fract(wh*7.31));
+}
+const vec3 GOLD = vec3(1.0, 0.74, 0.32);
+// 細部の出し入れ：1 画素が覆う幅（m）。波長がこれの 2〜3 倍より細かい模様は消して、平均の色にする（遠くのちらつき防止）
+float gFoot = 0.05;
+float lodW(float lam){ return clamp(lam/(gFoot*3.0+1e-4)-0.6, 0.0, 1.0); }
+float facS(vec3 p, vec3 n){ vec2 t2 = vec2(-n.z, n.x); float l = length(t2); return l > 0.25 ? dot(p.xz, t2/l) : p.x+p.z; }
+// 切石の石積み。x：石ごとの明るさ、y：目地（0..1）
+vec2 ashlar(float s, float y, float bw, float bh){
+  float row = floor(y/bh), fx = s/bw+0.5*mod(row, 2.0);
+  vec2 c = vec2(floor(fx), row), f = vec2(fract(fx), fract(y/bh));
+  float j = max(smoothstep(0.05/bw, 0.0, min(f.x, 1.0-f.x)), smoothstep(0.05/bh, 0.0, min(f.y, 1.0-f.y)));
+  return vec2(0.84+0.28*hash21(c), j);
+}
+vec3 goldTone(float h){ return h < 0.33 ? vec3(1.0,0.64,0.33) : (h < 0.66 ? vec3(1.0,0.78,0.36) : vec3(1.0,0.87,0.56)); }
+// 鱗の瓦（約 0.34 m）。色の揺らぎ、縁の影、瓦ごとの傾き
+void tiles(vec3 p, inout vec3 n, inout Mat m, vec3 base, vec3 alt){
+  float w = lodW(0.34);
+  float row = floor(p.y/0.3), fy = fract(p.y/0.3), sx = facS(p, n)/0.34+0.5*mod(row, 2.0);
+  vec2 tc = vec2(floor(sx), row); float fx = fract(sx)-0.5;
+  float edge = smoothstep(0.40, 0.53, length(vec2(fx, (1.0-fy)*0.95)));
+  vec3 th = hash33(vec3(tc, 5.0));
+  m.alb = mix(base, mix(base, alt, th.x)*(0.8+0.4*th.y), w)*(1.0-0.45*edge*w);
+  vec2 t2 = normalize(vec2(-n.z, n.x)+1e-4);
+  n = normalize(n+(vec3(t2.x, 0.0, t2.y)*fx*0.35+vec3(0.0, 1.0, 0.0)*(0.5-fy)*0.25)*w);
+  m.rough = 0.16+0.1*th.z;
+}
+// 色ガラス（菱形の鉛の枠、0.28 m）。昼は濃い色の反射、夜は色つきで光る
+void stained(vec3 p, vec3 n, float v, float on, inout Mat m){
+  float w = lodW(0.6);
+  vec2 q = vec2(facS(p, n), p.y)/0.6, dq = vec2(q.x+q.y, q.x-q.y)*0.7071;
+  vec2 c = floor(dq), f = fract(dq)-0.5;
+  float lead = smoothstep(0.38, 0.5, max(abs(f.x), abs(f.y)))*w;
+  vec3 gh = hash33(vec3(c, v*17.0));
+  vec3 glass = gh.x < 0.34 ? vec3(0.06,0.16,0.75) : (gh.x < 0.58 ? vec3(0.8,0.08,0.10) : (gh.x < 0.86 ? vec3(1.0,0.62,0.12) : vec3(0.08,0.55,0.25)));
+  vec3 wt = fract(v*7.13) < 0.3 ? vec3(0.55,0.7,1.25) : (fract(v*7.13) < 0.55 ? vec3(1.25,0.7,0.75) : vec3(1.0));   // 窓ごとの色合い（遠くでも残る）
+  m.alb = mix(vec3(0.02), glass*0.10, w)*(1.0-lead); m.rough = 0.05;
+  vec3 g = winGlow(v)*on;
+  m.emi = mix(g*wt, (g*0.35+glass*length(g)*0.8), 0.75*w)*(1.0-0.85*lead);
+}
+Mat material(float id, vec3 p, inout vec3 n, float t){
+  Mat m; m.alb = vec3(0.5); m.rough = 0.8; m.metal = 0.0; m.emi = vec3(0.0); m.trans = 0.0;
+  float base = floor(id+0.001), v = clamp(fract(id+0.001)/0.85, 0.0, 1.0);
+  float r = length(p.xz), a = atan(p.z, p.x);
+  float on = lightOn(p);
+  if (base == M_GROUND) {
+    if (n.y > 0.6) {
+      bool garden = (r > 220.0 && r < 240.0) || (r > 148.0 && r < 180.0);
+      float nz = fbm2(p.xz*0.35);
+      if (garden) {
+        // 芝と花壇。花は 0.45 m の区画ごとに 6 色
+        m.alb = mix(vec3(0.045,0.10,0.025), vec3(0.10,0.15,0.035), nz); m.rough = 0.9;
+        float wf = lodW(0.45), bed = smoothstep(0.45, 0.6, vnoise(p.xz*0.22));
+        vec2 fc = floor(p.xz/0.45); float fh = hash21(fc), ft = hash21(fc+9.1);
+        vec3 fcol = ft < 0.17 ? vec3(0.85,0.08,0.12) : (ft < 0.34 ? vec3(0.95,0.45,0.65) : (ft < 0.5 ? vec3(0.95,0.85,0.25) : (ft < 0.67 ? vec3(0.9,0.9,0.92) : (ft < 0.84 ? vec3(0.55,0.25,0.85) : vec3(1.0,0.5,0.15)))));
+        float fl = step(0.45, fh)*bed;
+        m.alb = mix(m.alb, mix(m.alb, fcol*0.75, 0.55*bed), 1.0-wf);
+        m.alb = mix(m.alb, fcol*0.8, fl*wf);
+      } else {
+        // 敷石（1.2×0.8 m）。目地と石ごとの色
+        float wp = lodW(0.8);
+        vec2 as = ashlar(p.x, p.z, 1.2, 0.8);
+        m.alb = vec3(0.52,0.46,0.38)*(0.84+0.3*nz)*mix(1.0, as.x*(1.0-0.3*as.y), wp); m.rough = 0.62;
+        float dav = mod(a+PI*0.125, PI*0.25)-PI*0.125, x = r*sin(dav);
+        if (abs(x) < 10.0 && r < 400.0) {
+          // 大通り：大理石に金の象嵌（2 本の線と、6 m ごとの菱形）
+          m.alb = vec3(0.76,0.73,0.67)*(0.93+0.08*nz); m.rough = 0.22;
+          float wg = lodW(0.25);
+          float dia = abs(abs(x)*0.9+abs(mod(r, 6.0)-3.0)-2.4);
+          if ((abs(abs(x)-4.0) < 0.18 || dia < 0.12) && wg > 0.2) { m.alb = GOLD; m.metal = 1.0; m.rough = 0.2; }
+        } else if (r < 140.0) {
+          // 王宮前の広場：同心円の金の線（6 m おき）
+          if (abs(fract(r/6.0)-0.5) > 0.485 && lodW(0.2) > 0.2) { m.alb = GOLD; m.metal = 1.0; m.rough = 0.22; }
+          else { m.alb = vec3(0.78,0.76,0.70)*(0.92+0.1*nz)*mix(1.0, as.x*(1.0-0.2*as.y), wp); m.rough = 0.25; }
+        }
+      }
+    } else {
+      // 段丘の擁壁：大きな切石、窓、上端の金の帯、垂れる蔦
+      float s = a*r;
+      m.alb = vec3(0.56,0.49,0.39)*(0.84+0.28*fbm2(vec2(s*0.5, p.y*0.8)));
+      vec2 as = ashlar(s, p.y, 1.8, 0.9); m.alb *= mix(1.0, as.x*(1.0-0.3*as.y), lodW(0.9));
+      m.rough = 0.8;
+      float gl = groundY(r+1.5), gu = groundY(r-1.5);
+      float iv = fbm2(vec2(s*0.12, p.y*0.05))-(gu-p.y)*0.075;
+      if (gu-gl > 10.0 && iv > 0.16 && p.y < gu-1.3) { vec3 lh = hash33(floor(vec3(s, p.y, r)*2.2)); m.alb = vec3(0.05,0.10,0.03)*(0.55+0.7*lh.x); n = normalize(n+(lh-0.5)*0.8); m.rough = 0.9; m.trans = 0.3;
+        if (lh.y > 0.93) m.alb = vec3(0.85,0.35,0.55)*0.7; return m; }
+      if (gu-gl > 10.0) {
+        float wy = p.y-gl, row = floor((wy-4.5)/7.0);
+        if (row >= 0.0 && wy < gu-gl-4.0) {
+          float wx = mod(s, 6.0)-3.0, wyy = (wy-4.5)-row*7.0-2.5;
+          if (winShape(vec2(wx, wyy)*vec2(0.85,0.8)) < 0.0) { stained(p, n, hash21(vec2(floor(s/6.0), row+gl)), on, m); }
+        }
+        if (p.y > gu-1.3) { m.alb = GOLD; m.metal = 1.0; m.rough = 0.25; }
+      }
+    }
+  } else if (base == M_WALL) {
+    float k = v*5.0;
+    m.alb = k < 1.0 ? vec3(0.70,0.62,0.48) : (k < 2.0 ? vec3(0.64,0.50,0.34) : (k < 3.0 ? vec3(0.76,0.74,0.69) : (k < 4.0 ? vec3(0.68,0.48,0.42) : vec3(0.52,0.58,0.62))));
+    m.alb *= 0.88+0.2*fbm2(vec2(p.x+p.z, p.y)*0.6);
+    float yl = p.y-groundY(r);
+    vec2 as = ashlar(facS(p, n), yl, 1.2, 0.6);
+    m.alb *= mix(1.0, as.x*(1.0-0.3*as.y), lodW(0.6));
+    // 各階の境の帯（大理石）と、その中の金の細線
+    float fb = abs(mod(yl-2.6, 3.4)-1.7);
+    if (fb > 1.48) {
+      float wt = lodW(0.4), s2 = facS(p, n);
+      vec2 tq = vec2(s2/0.4, (yl-2.6)/0.4); vec2 tf = fract(tq)-0.5;
+      float pat = step(0.0, sin(tq.x*PI)*sin(tq.y*PI*2.0+0.8))*step(abs(length(tf)-0.28), 0.1);
+      vec3 tile = mix(vec3(0.85,0.84,0.80), vec3(0.03,0.12,0.45), pat);
+      m.alb = mix(vec3(0.55,0.6,0.7), tile, wt); m.rough = 0.2;
+      if (fb > 1.66) { m.alb = GOLD; m.metal = 1.0; m.rough = 0.22; }
+    } else m.rough = 0.72;
+  } else if (base == M_GOLD) {
+    // 金：0.5 m のモザイク（色の違う金箔）、槌目のきらめき（0.12 m）
+    float w1 = lodW(0.5), w2 = lodW(0.12);
+    vec3 cp = p/0.5, c = floor(cp), f = fract(cp)-0.5, h1 = hash33(c);
+    float edge = smoothstep(0.40, 0.5, max(max(abs(f.x), abs(f.y)), abs(f.z)));
+    m.alb = mix(GOLD, goldTone(h1.x)*(0.9+0.16*h1.y), w1)*(1.0-0.4*edge*w1);
+    m.metal = 1.0; m.rough = mix(0.26, 0.09+0.12*h1.z, w1);
+    n = normalize(n+(h1-0.5)*0.24*w1);
+    vec3 h2 = hash33(floor(p*8.0)+7.0); n = normalize(n+(h2-0.5)*0.12*w2);
+  } else if (base == M_ROOFB) {
+    tiles(p, n, m, mix(vec3(0.02,0.09,0.30), vec3(0.015,0.26,0.28), v), vec3(0.01,0.05,0.42));
+  } else if (base == M_ROOFR) {
+    tiles(p, n, m, vec3(0.45,0.15,0.07), vec3(0.62,0.26,0.10)); m.rough = 0.45;
+  } else if (base == M_UNDER) {
+    // 底：青銅色の板（6 m）と、光る回路の線
+    float s = a*r;
+    m.alb = vec3(0.23,0.21,0.20)*(0.74+0.4*fbm2(vec2(a*40.0, p.y*0.08))); m.rough = 0.55;
+    vec2 q = vec2(s, p.y)/6.0, c = floor(q), f = fract(q);
+    float wpn = lodW(2.0);
+    float seam = max(smoothstep(0.03, 0.0, min(f.x, 1.0-f.x)), smoothstep(0.03, 0.0, min(f.y, 1.0-f.y)));
+    m.alb *= 1.0-0.35*seam*wpn;
+    vec2 hc = hash22(c);
+    float tr = max(smoothstep(0.022, 0.0, abs(f.x-0.2-0.6*hc.x))*step(f.y, 0.3+0.6*hc.y), smoothstep(0.022, 0.0, abs(f.y-0.3-0.6*hc.y))*step(abs(f.x-0.5), 0.35));
+    float k = floor((-110.0-p.y)/44.0+0.5), yk = -110.0-44.0*k;
+    float band = smoothstep(1.4, 0.5, abs(p.y-(yk-9.0)));
+    float vl = smoothstep(0.7, 0.2, abs(mod(s, 40.0)-20.0))*step(p.y, yk-9.0)*step(yk-40.0, p.y);
+    m.emi = vec3(0.25,0.7,1.0)*max(max(band, vl*0.7), tr*0.8*wpn)*(0.5+2.5*uNight)*uCrystal;
+  } else if (base == M_CRYSTAL) {
+    m.alb = vec3(0.02,0.05,0.08); m.rough = 0.05;
+    float f = 0.55+0.45*hash31(sign(n)*3.0+floor(n*1.999)*7.0)+0.15*sin(gT*0.9+dot(p, vec3(0.05)));
+    float vein = smoothstep(0.07, 0.0, abs(vnoise3(p*0.045)-0.5))*0.8+smoothstep(0.05, 0.0, abs(vnoise3(p*0.11+3.0)-0.5))*0.5;
+    m.emi = vec3(0.22,0.68,1.0)*(0.9+5.5*uNight)*f*uCrystal*(0.5+1.7*vein);
+  } else if (base == M_LEAF) {
+    vec3 lh = hash33(floor(p*2.6));
+    m.alb = mix(vec3(0.045,0.09,0.025), vec3(0.11,0.15,0.035), v)*(0.6+0.6*lh.x); m.rough = 0.85; m.trans = 0.6;
+    if (v > 0.8) m.alb = mix(vec3(0.95,0.55,0.72), vec3(0.98,0.92,0.95), lh.y)*(0.6+0.4*lh.x)*0.8;   // 花の咲く木
+    n = normalize(n+(lh-0.5)*0.9);
+  } else if (base == M_WATER) {
+    m.alb = vec3(0.01,0.03,0.035); m.rough = 0.03;
+    float ww = lodW(0.5);
+    n = normalize(n+vec3(sin(p.x*0.9+gT*1.3)+sin(p.z*1.3-gT*1.1), 0.0, cos(p.z*0.8+gT*1.2)+cos(p.x*1.4-gT*0.9))*0.025
+                   +vec3(sin(p.x*7.0+p.z*3.0+gT*4.0), 0.0, cos(p.z*6.0-p.x*2.0+gT*3.7))*0.02*ww);
+  } else if (base == M_RIM) {
+    float s = a*r;
+    m.alb = vec3(0.62,0.53,0.40)*(0.82+0.28*fbm2(vec2(s*0.35, p.y*0.35))); m.rough = 0.8;
+    vec2 as = ashlar(s, p.y, 2.0, 1.0); m.alb *= mix(1.0, as.x*(1.0-0.3*as.y), lodW(1.0));
+    if (abs(n.y) < 0.5 && r > 419.0) {
+      float wx = mod(s, 7.36)-3.68;
+      if (winShape(vec2(wx, p.y-12.0)*vec2(0.42,0.36)) < 0.0) { stained(p, n, hash21(vec2(floor(s/7.36), 3.0)), on*1.3, m); }
+      if (winShape(vec2(wx, p.y+14.0)*vec2(0.8,0.7)) < 0.0) { stained(p, n, hash21(vec2(floor(s/7.36), 9.0)), on, m); }
+      if (abs(p.y-24.0) < 0.6) { m.alb = GOLD; m.metal = 1.0; m.rough = 0.25; }
+    }
+  } else if (base == M_MARBLE) {
+    // 大理石：筋の入った白、磨かれた面
+    float w = lodW(0.6);
+    float vn = abs(sin(dot(p, vec3(0.7,1.3,0.5))+4.0*vnoise3(p*0.35)+2.0*vnoise3(p*1.1)));
+    m.alb = vec3(0.83,0.81,0.76)*(0.95+0.05*vnoise(p.xz*3.0+p.y));
+    m.alb = mix(m.alb, vec3(0.56,0.54,0.53), smoothstep(0.09, 0.0, vn)*0.55*w);
+    m.rough = 0.16;
+  } else if (base == M_WINDOW) {
+    stained(p, n, v, on, m);
+  } else if (base == M_HULL) {
+    m.alb = vec3(0.76,0.70,0.58); m.rough = 0.25;
+  } else if (base == M_ROCK) {
+    m.alb = vec3(0.30,0.24,0.18)*(0.72+0.4*fbm2(vec2(a*6.0, p.y*0.08)))*(0.9+0.1*sin(p.y*0.45)); m.rough = 0.8;
+    if (n.y > 0.72) { m.alb = vec3(0.06,0.12,0.03)*(0.8+0.4*vnoise(p.xz*0.8)); m.rough = 0.9; }
+    float vein = smoothstep(0.462, 0.49, abs(fract(p.y*0.06+0.3*sin(a*5.0))-0.5));
+    m.emi = vec3(0.25,0.7,1.0)*vein*(0.2+1.2*uNight)*uCrystal*step(n.y, 0.5);
+  } else if (base == M_SAIL) {
+    m.alb = vec3(0.84,0.80,0.70); m.rough = 0.9; m.trans = 0.8;
+  } else if (base == M_BRONZE) {
+    m.alb = vec3(0.52,0.34,0.18); m.metal = 1.0; m.rough = 0.34;
+  } else if (base == M_TRUNK) {
+    m.alb = vec3(0.10,0.07,0.05);
+  } else if (base == M_FLAG) {
+    m.alb = v < 0.34 ? vec3(0.03,0.07,0.36) : (v < 0.67 ? vec3(0.50,0.03,0.05) : vec3(0.80,0.58,0.12)); m.rough = 0.7; m.trans = 0.5;
+  } else if (base == M_LAMP) {
+    m.alb = vec3(0.9,0.85,0.7); m.rough = 0.15;
+    m.emi = vec3(1.0,0.66,0.32)*(0.1+3.2*on);
+  } else if (base == M_PALACE) {
+    // 王宮：筋入りの大理石、金の唐草、瑠璃の帯（金の星と黄鉄の粒）、金の縁
+    float yl = p.y-105.0, s = facS(p, n);
+    float b = abs(fract(yl/14.0)-0.5);
+    float wm = lodW(0.6);
+    float vn = abs(sin(dot(p, vec3(0.7,1.3,0.5))+4.0*vnoise3(p*0.35)));
+    m.alb = vec3(0.84,0.82,0.77); m.alb = mix(m.alb, vec3(0.58,0.56,0.55), smoothstep(0.09, 0.0, vn)*0.5*wm); m.rough = 0.16;
+    float wa = lodW(1.0);
+    float ar = min(abs(sin(s*0.75)*0.8+0.6*sin(yl*0.75)), abs(sin(s*0.75+1.6)*0.8-0.6*sin(yl*0.75)));
+    if (ar < 0.07 && wa > 0.3) { m.alb = GOLD; m.metal = 1.0; m.rough = 0.2; }
+    if (b > 0.43) {
+      m.alb = vec3(0.02,0.055,0.27)*(0.8+0.4*vnoise(vec2(s, yl)*0.8)); m.rough = 0.18; m.metal = 0.0;
+      vec2 sq = vec2(s, yl)/3.0, sc = floor(sq), sf = fract(sq)-0.5;
+      float sa = atan(sf.y, sf.x), sr = length(sf)*(1.0+0.45*abs(cos(4.0*sa)));
+      if (sr < 0.2 && lodW(1.2) > 0.3) { m.alb = GOLD; m.metal = 1.0; m.rough = 0.16; }
+      else if (hash31(floor(p*14.0)) > 0.982 && lodW(0.07) > 0.3) { m.alb = GOLD*1.1; m.metal = 1.0; m.rough = 0.1; }
+    }
+    if (abs(b-0.43) < 0.012) { m.alb = GOLD; m.metal = 1.0; m.rough = 0.22; }
+  }
+  return m;
+}
+
+// ---------------------------------------------------------------- 光の計算
+vec3 brdf(vec3 n, vec3 v, vec3 l, Mat m){
+  float nl = max(dot(n,l), 0.0); if (nl <= 0.0) return vec3(0.0);
+  float nv = max(dot(n,v), 1e-3); vec3 h = normalize(v+l);
+  float al = max(m.rough*m.rough, 0.003), a2 = al*al;
+  vec3 F0 = mix(vec3(0.04), m.alb, m.metal);
+  vec3 F = F0+(1.0-F0)*pow(1.0-max(dot(h,v),0.0), 5.0);
+  float nh = max(dot(n,h),0.0), dd = nh*nh*(a2-1.0)+1.0, D = a2/(PI*dd*dd);
+  float k = al*0.5, G = (nv/(nv*(1.0-k)+k))*(nl/(nl*(1.0-k)+k));
+  return ((1.0-F)*(1.0-m.metal)*m.alb/PI + F*min(D, 80.0)*G/(4.0*nv*nl+1e-4))*nl;
+}
+vec2 rayCylY(vec3 ro, vec3 rd, float R, float y0, float y1){
+  float ty0 = -1e9, ty1 = 1e9;
+  if (abs(rd.y) < 1e-6) { if (ro.y < y0 || ro.y > y1) return vec2(1.0,-1.0); }
+  else { float a = (y0-ro.y)/rd.y, b = (y1-ro.y)/rd.y; ty0 = min(a,b); ty1 = max(a,b); }
+  float A = dot(rd.xz, rd.xz), B = dot(ro.xz, rd.xz), C = dot(ro.xz, ro.xz)-R*R;
+  float tc0 = -1e9, tc1 = 1e9;
+  if (A < 1e-9) { if (C > 0.0) return vec2(1.0,-1.0); }
+  else { float D = B*B-A*C; if (D < 0.0) return vec2(1.0,-1.0); D = sqrt(D); tc0 = (-B-D)/A; tc1 = (-B+D)/A; }
+  return vec2(max(ty0, tc0), min(ty1, tc1));
+}
+bool traceScene(vec3 ro, vec3 rd, float tmax, int steps, out float tHit, out float id){
+  tHit = tmax; id = -1.0;
+  vec2 tb = rayCylY(ro, rd, 1120.0, -490.0, 360.0);
+  if (tb.y < max(tb.x, 0.0)) return false;
+  float t = max(tb.x, 0.0), tEnd = min(tb.y, tmax);
+  gClamp = true;
+  float lastD = 1e9, lastId = -1.0;
+  for (int i=0;i<steps;i++){
+    gLod = t;
+    vec2 h = map(ro+rd*t);
+    float eps = 0.0006*t+0.003;
+    if (h.y > 0.0 && h.x < eps) { tHit = t; id = h.y; return true; }
+    t += h.y > 0.0 ? h.x*0.92 : max(h.x, eps);
+    lastD = h.x; lastId = h.y;
+    if (t > tEnd) return false;
+  }
+  if (lastId > 0.0 && lastD < 1.5+0.004*t) { tHit = t; id = lastId; return true; }
+  return false;
+}
+vec3 calcNormal(vec3 p, float t){
+  bool keep = gClamp; gClamp = false;
+  float e = 0.0015+0.0004*t; const vec2 k = vec2(1.0,-1.0);
+  vec3 n = k.xyy*map(p+k.xyy*e).x + k.yyx*map(p+k.yyx*e).x + k.yxy*map(p+k.yxy*e).x + k.xxx*map(p+k.xxx*e).x;
+  gClamp = keep;
+  return normalize(n);
+}
+float calcAO(vec3 p, vec3 n){
+  bool keep = gClamp; gClamp = false;
+  float occ = 0.0, sca = 1.0;
+  for (int i=0;i<5;i++){ float h = 0.25+1.5*float(i*i); occ += max(h-map(p+n*h).x, 0.0)*sca; sca *= 0.72; }
+  gClamp = keep;
+  return clamp(1.0-0.045*occ, 0.0, 1.0);
+}
+float softShadow(vec3 ro, vec3 rd, float tmax, float k, int steps){
+  vec2 tb = rayCylY(ro, rd, 1120.0, -490.0, 360.0);
+  tmax = min(tmax, tb.y);
+  float res = 1.0, t = 0.06;
+  gClamp = true;
+  for (int i=0;i<steps;i++){
+    vec2 h = map(ro+rd*t);
+    if (h.y > 0.0) { if (h.x < 0.002+0.0008*t) return 0.0; res = min(res, k*h.x/t); }
+    t += clamp(h.x, 0.05+0.003*t, 40.0);
+    if (res < 0.003 || t > tmax) break;
+  }
+  res = clamp(res, 0.0, 1.0);
+  return res*res*(3.0-2.0*res);
+}
+// 夜の街灯：環状の通りに 18 m ごと
+const float RS[8] = float[8](399.0, 370.0, 339.0, 309.8, 267.0, 240.0, 182.0, 135.0);
+vec3 cityLight(vec3 p, vec3 n){
+  if (uNight < 0.002) return vec3(0.0);
+  float r = length(p.xz);
+  if (r > 430.0 || p.y < -10.0) return vec3(0.0);
+  float on = lightOn(p); if (on < 0.002) return vec3(0.0);
+  float a = atan(p.z, p.x); vec3 acc = vec3(0.0);
+  for (int i=0;i<8;i++){
+    float rs = RS[i]; if (abs(r-rs) > 30.0) continue;
+    float gy = groundY(rs-0.5), nl = floor(TAU*rs/18.0), s = TAU/nl, da = a-floor(a/s+0.5)*s;
+    vec3 d = vec3(0.0, gy+5.0, rs)-vec3(r*sin(da), p.y, r*cos(da));
+    float d2 = dot(d,d);
+    acc += vec3(1.0,0.62,0.32)*(0.25+0.75*max(dot(n, vec3(0.0)+d*inversesqrt(d2)), 0.0))/(1.0+d2*0.02);
+  }
+  return acc*on*1.4;
+}
+vec3 crystalLight(vec3 p, vec3 n){
+  vec3 d1 = vec3(0.0,-402.0,0.0)-p; float l1 = dot(d1,d1);
+  vec3 c = vec3(0.25,0.65,1.0)*(0.15+1.2*uNight)*12000.0/(l1+6000.0)*max(dot(n, d1*inversesqrt(l1)), 0.0);
+  vec3 d2 = vec3(0.0,336.0,0.0)-p; float l2 = dot(d2,d2);
+  c += vec3(0.3,0.7,1.0)*(1.4*uNight)*2500.0/(l2+600.0)*max(dot(n, d2*inversesqrt(l2)), 0.0);
+  return c*uCrystal;
+}
+vec3 fogCol(vec3 rd){
+  vec3 c = skyTex(normalize(vec3(rd.x, max(rd.y,0.0)*0.4+0.015, rd.z)), 3.0);
+  float cs = max(dot(rd, uSunDir), 0.0);
+  return c + uSunCol*(0.010*pow(cs, 8.0)+0.03*pow(cs, 64.0));
+}
+vec3 applyFog(vec3 col, vec3 ro, vec3 rd, float t){
+  float hm = ro.y+rd.y*t*0.5;
+  float den = uFogDen*(1.0+1.5*exp(-(hm+600.0)/400.0));
+  float T = exp(-t*den);
+  return col*T + fogCol(rd)*(1.0-T);
+}
+
+vec3 shadeLite(vec3 p, vec3 n, vec3 rd, float id, float t){
+  vec3 nn = n; Mat m = material(id, p, nn, t);
+  vec3 col = m.emi;
+  if (max(uKeyCol.r, uKeyCol.g) > 1e-4 && dot(nn, uKeyDir) > 0.0) col += brdf(nn, -rd, uKeyDir, m)*uKeyCol*softShadow(p+n*0.1, uKeyDir, 1200.0, 8.0, 24);
+  col += m.alb*(1.0-m.metal)*(skyTex(nn, 5.0)+cityLight(p, nn)+crystalLight(p, nn))*0.85;
+  vec3 e2 = skyTex(reflect(rd, nn), 2.0+4.0*m.rough);
+  col += m.metal*m.alb*mix(e2, vec3(dot(e2, vec3(0.3,0.5,0.2))), 0.6);
+  return col;
+}
+vec3 shadeFull(vec3 p, vec3 n, vec3 rd, float id, float t){
+  vec3 nn = n; Mat m = material(id, p, nn, t);
+  float base = floor(id+0.001);
+  vec3 v = -rd, col = m.emi;
+  bool keyOn = max(uKeyCol.r, max(uKeyCol.g, uKeyCol.b)) > 1e-4;
+  float sh = 0.0;
+  if (keyOn && (dot(nn, uKeyDir) > 0.0 || m.trans > 0.0)) sh = softShadow(p+n*(0.03+0.0006*t), uKeyDir, 2500.0, 12.0, SSTEPS);
+  if (keyOn) {
+    col += brdf(nn, v, uKeyDir, m)*uKeyCol*sh;
+    if (m.trans > 0.0) col += m.alb*uKeyCol*m.trans*max(-dot(nn, uKeyDir), 0.0)*(0.25+0.75*sh)*0.5;
+  }
+  float ao = calcAO(p, n);
+  vec3 bounce = uKeyCol*max(uKeyDir.y, 0.0)*0.16*vec3(0.62,0.55,0.45)*clamp(0.6-0.5*nn.y, 0.0, 1.0);
+  col += m.alb*(1.0-m.metal)*((skyTex(nn, 5.0)+bounce+cityLight(p, nn))*ao + crystalLight(p, nn));
+  if (uNight > 0.01) { vec3 d2 = vec3(0.0,336.0,0.0)-p; float l2 = dot(d2,d2); col += brdf(nn, v, d2*inversesqrt(l2), m)*vec3(0.3,0.7,1.0)*uNight*uCrystal*PI*1800.0/(l2+600.0)*m.metal; }
+  vec3 F0 = mix(vec3(0.04), m.alb, m.metal);
+  float nv = max(dot(nn, v), 0.0);
+  vec3 F = F0+(max(vec3(1.0-m.rough), F0)-F0)*pow(1.0-nv, 5.0);
+  vec3 R = reflect(rd, nn), env;
+  bool shiny = m.metal > 0.5 || base == M_WATER || base == M_WINDOW || base == M_CRYSTAL;
+#if REFL > 0
+  if (shiny && t < 1800.0) {
+    vec3 Rj = normalize(R+m.rough*m.rough*rndSphere()*0.9); if (dot(Rj, nn) < 0.0) Rj = R;
+    vec3 po = p+n*(0.05+0.0005*t);
+    float th, ih;
+    if (traceScene(po, Rj, 1600.0, RSTEPS, th, ih)) { vec3 ph = po+Rj*th; float fs = gFoot; gFoot = (t+th)*uPixAng*1.5; env = applyFog(shadeLite(ph, calcNormal(ph, th), Rj, ih, th), po, Rj, th); gFoot = fs; }
+    else env = skyTex(Rj, 0.0);
+  } else
+#endif
+  env = skyTex(R, 1.0+5.0*m.rough);
+  if (base == M_GOLD || base == M_BRONZE) env = mix(env, vec3(dot(env, vec3(0.3,0.5,0.2))), 0.6);
+  if (m.metal > 0.5) env += vec3(1.0,0.62,0.30)*0.55*lightOn(p)*(0.35+0.65*clamp(1.0-R.y, 0.0, 1.0));
+  if (base == M_CRYSTAL) col += m.emi*1.3*pow(1.0-nv, 2.5);
+  col += F*env*mix(ao, 1.0, 0.3);
+  return col;
+}
+
+// ---------------------------------------------------------------- 雲海と積雲（高さ場＋立体のゆらぎ）
+const vec4 CU[6] = vec4[6](vec4(-520.0,-1150.0,-380.0,330.0), vec4(900.0,-620.0,-330.0,300.0), vec4(-1250.0,150.0,-300.0,360.0),
+  vec4(250.0,1150.0,-360.0,330.0), vec4(1350.0,700.0,-260.0,380.0), vec4(-300.0,-2600.0,-350.0,420.0));
+float cloudTop(vec2 xz){
+  vec2 uv = xz*0.00105+vec2(uCloudShift, uCloudShift*0.3);
+  float n = vnoise(uv)*0.55+vnoise(uv*2.07+3.1)*0.28+vnoise(uv*4.3+7.7)*0.14;
+  float top = -730.0+320.0*n;
+  for (int i=0;i<6;i++){ vec2 dd = xz-CU[i].xy; float d2 = dot(dd,dd)/(CU[i].w*CU[i].w);
+    if (d2 < 1.0) { float lump = 0.72+0.42*vnoise(xz*0.0075+float(i)*7.3); top = max(top, -730.0+(CU[i].z+730.0)*sqrt(1.0-d2)*lump); } }
+  return top;
+}
+float cloudNear = 1e9;
+float cloudDens(vec3 p, float top){
+  float h = top-p.y; if (h < -95.0) return 0.0;
+  vec3 q = p*0.0085+vec3(uCloudShift*6.0, 0.0, 0.0);
+  float det = vnoise3(q)*0.55+vnoise3(q*2.3+5.0)*0.30+vnoise3(q*5.1+9.0)*0.15;
+  float d = clamp((h+110.0*(det-0.5))/70.0, 0.0, 1.0);
+  if (cloudNear < 900.0 && d > 0.0 && d < 0.95) d = clamp(d-0.35*(vnoise3(q*13.0+2.0)-0.35)*(1.0-d)*smoothstep(900.0, 300.0, cloudNear), 0.0, 1.0);
+  return d*0.008;
+}
+// 太陽の方向へ 3 点、高さ場だけで雲の厚みを見積もる（隣の雲の山が落とす影）
+float sunOD(vec3 p){
+  float od = 0.0, prev = 0.0;
+  for (int i=0;i<3;i++){
+    float sd = i==0 ? 35.0 : (i==1 ? 110.0 : 280.0);
+    vec3 x = p+uKeyDir*sd;
+    od += clamp((cloudTop(x.xz)-x.y)/45.0+0.3, 0.0, 1.0)*0.008*(sd-prev);
+    prev = sd;
+  }
+  return od;
+}
+float islandShadow(vec3 p){
+  if (uKeyDir.y < 0.01) return 1.0;
+  float k = (-120.0-p.y)/uKeyDir.y; if (k < 0.0) return 1.0;
+  return smoothstep(300.0, 470.0, length(p.xz+uKeyDir.xz*k));
+}
+float hg(float mu, float g){ float g2 = g*g; return (1.0-g2)/pow(1.0+g2-2.0*g*mu, 1.5); }
+vec4 clouds(vec3 ro, vec3 rd, float tmax){
+  const float YT = -250.0, YB = -1050.0;
+  float t0, t1;
+  if (abs(rd.y) < 1e-5) { if (ro.y > YT || ro.y < YB) return vec4(0.0,0.0,0.0,1.0); t0 = 0.0; t1 = 6e4; }
+  else { float a = (YT-ro.y)/rd.y, b = (YB-ro.y)/rd.y; t0 = max(min(a,b), 0.0); t1 = max(a,b); }
+  t1 = min(min(t1, tmax), 6e4);
+  if (t1 <= t0) return vec4(0.0,0.0,0.0,1.0);
+  float mu = dot(rd, uKeyDir);
+  float phase = mix(hg(mu, 0.6), hg(mu, -0.2), 0.3)*(3.0/(4.0*PI));
+  vec3 amb = skyTex(vec3(0.0,1.0,0.0), 6.0)*1.25;
+  vec3 fc = fogCol(rd);
+  vec3 S = vec3(0.0); float T = 1.0, t = t0, jit = rnd();
+  bool keyOn = max(uKeyCol.r, uKeyCol.g) > 1e-4;
+  for (int i=0;i<CSTEPS;i++){
+    vec3 p = ro+rd*t;
+    float top = cloudTop(p.xz), above = p.y-top;
+    if (above > 80.0) { t += max(above*0.55, 4.0+0.01*t); if (t > t1) break; continue; }
+    float dt = clamp(0.02*t, 5.0, 400.0);
+    vec3 q = ro+rd*(t+dt*jit);
+    cloudNear = t;
+    float dens = cloudDens(q, top);
+    if (dens > 1e-5) {
+      float depth = max(top-q.y, 0.0);
+      vec3 Lt = amb*(0.40+0.60*exp(-depth*0.005));
+      if (keyOn) { float tau = sunOD(q); vec3 kn = mix(uKeyCol, vec3(dot(uKeyCol, vec3(0.3,0.5,0.2))), 0.55);
+        Lt += (uKeyCol*exp(-tau)*phase+kn*0.05*exp(-tau*0.15))*islandShadow(q); }
+      vec3 dc = q-vec3(0.0,-402.0,0.0);
+      Lt += vec3(0.25,0.65,1.0)*uCrystal*(0.15+1.0*uNight)*24000.0/(dot(dc,dc)+40000.0)*exp(-depth*0.01);
+      float Tf = exp(-(t+dt*jit)*uFogDen*0.7);
+      float Ts = exp(-dens*dt);
+      S += T*(1.0-Ts)*mix(fc, Lt, Tf);
+      T *= Ts;
+      if (T < 0.02) { T = 0.0; break; }
+    }
+    t += dt; if (t > t1) break;
+  }
+  return vec4(S, T);
+}
+
+// ---------------------------------------------------------------- 外壁から落ちる 10 本の滝と、その下の霧
+void waterfalls(vec3 ro, vec3 rd, float tHit, inout vec3 col){
+  for (int k=0;k<10;k++){
+    float j = floor(float(k)*3.6+0.001), th = (j+0.5)*TAU/36.0;
+    vec2 dir = vec2(cos(th), sin(th));
+    vec3 N = vec3(dir.x, 0.04, dir.y);
+    float den = dot(N, rd);
+    if (abs(den) > 1e-4) {
+      float t = (424.36-dot(N, ro))/den;
+      if (t > 0.5 && t < tHit) {
+        vec3 x = ro+rd*t;
+        float u = dot(x.xz, vec2(-dir.y, dir.x)), vv = 9.0-x.y;
+        if (vv > 0.0 && vv < 560.0) {
+          float w = 7.0+0.09*vv;
+          float mk = smoothstep(w, w*0.45, abs(u));
+          float streak = vnoise(vec2(u*1.6+float(k)*13.0, vv*0.02-gT*1.4))*0.6+vnoise(vec2(u*4.0, vv*0.06-gT*3.2))*0.4;
+          float al = mk*smoothstep(0.0, 4.0, vv)*smoothstep(560.0, 240.0, vv)*smoothstep(0.25, 0.75, streak)*mix(0.9, 0.35, smoothstep(80.0, 400.0, vv));
+          if (al > 0.003) {
+            float fwd = pow(max(dot(rd, uKeyDir), 0.0), 6.0);
+            vec3 lc = uKeyCol*(0.12+0.5*fwd)*(0.6+0.6*streak)+skyTex(vec3(dir.x,0.3,dir.y), 5.0)*1.1+vec3(0.25,0.6,1.0)*uNight*0.45*uCrystal;
+            lc *= 1.0+0.8*exp(-vv*0.12);
+            col = mix(col, applyFog(vec3(0.85,0.9,0.95)*lc, ro, rd, t), al);
+          }
+        }
+      }
+    }
+    vec3 oc = vec3(dir.x*452.0, -385.0, dir.y*452.0)-ro;
+    float tc = dot(oc, rd);
+    if (tc > 0.0 && tc < tHit+120.0) {
+      float d2 = max(dot(oc,oc)-tc*tc, 0.0);
+      float tau = 0.75*exp(-d2/(2.0*60.0*60.0));
+      vec3 mc = uKeyCol*0.12+skyTex(vec3(0.0,1.0,0.0), 5.0)*1.1+vec3(0.25,0.6,1.0)*uNight*0.3*uCrystal;
+      col = mix(col, applyFog(mc, ro, rd, tc), 1.0-exp(-tau));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 光の粒：浮遊結晶の光輪、空へ昇る灯籠、飛行船の灯
+vec3 halo(vec3 ro, vec3 rd, float tHit, vec3 c, float sig){
+  vec3 oc = c-ro; float tc = dot(oc, rd); if (tc < 0.0) return vec3(0.0);
+  float d2 = max(dot(oc,oc)-tc*tc, 0.0);
+  return vec3(exp(-d2/(2.0*sig*sig))*(tc < tHit ? 1.0 : exp(-(tc-tHit)/(sig*0.7))));
+}
+vec3 pointGlow(vec3 ro, vec3 rd, float tHit, vec3 lp, float rad, float I){
+  vec3 oc = lp-ro; float tc = dot(oc, rd);
+  if (tc <= 1.0 || tc > tHit) return vec3(0.0);
+  float d2 = max(dot(oc,oc)-tc*tc, 0.0);
+  float sa = max(rad/tc, uPixAng*0.6), a2 = d2/(tc*tc);
+  return vec3(I*exp(-a2/(2.0*sa*sa))/(tc*tc*6.2832*sa*sa));
+}
+// 王宮のまわりを回る鳥の 3 つの群れ。羽ばたく「へ」の字の影を、画素の大きさに合わせてぼかして描く
+float sdSeg(vec2 p, vec2 a, vec2 b){ vec2 pa = p-a, ba = b-a; float h = clamp(dot(pa,ba)/dot(ba,ba), 0.0, 1.0); return length(pa-ba*h); }
+void birds(vec3 ro, vec3 rd, float tHit, inout vec3 col){
+  float day = 1.0-uNight; if (day < 0.05) return;
+  vec3 amb = skyTex(vec3(0.0,1.0,0.0), 5.0);
+  for (int i=0;i<36;i++){
+    float fl = floor(float(i)/12.0);
+    vec4 h = hash42(vec2(float(i)*3.7, 1.9));
+    float R = 130.0+30.0*fl+5.0*fl*fl, w = fl == 1.0 ? -0.13 : 0.11, an = fl*2.1+gT*w;
+    vec3 fc = vec3(R*cos(an), 220.0+30.0*fl+8.0*sin(gT*0.5+fl), R*sin(an));
+    vec3 bp = fc+(h.xyz-0.5)*vec3(26.0,10.0,26.0)+vec3(sin(gT*0.9+h.w*9.0), sin(gT*1.3+h.x*7.0)*0.6, cos(gT*0.8+h.y*5.0))*2.5;
+    vec3 oc = bp-ro; float tc = dot(oc, rd);
+    if (tc <= 1.0 || tc > tHit) continue;
+    vec3 off = ro+rd*tc-bp;
+    float px = max(uPixAng*tc, 0.004);                 // 1 画素の幅（m）
+    if (dot(off, off) > (1.2+2.0*px)*(1.2+2.0*px)) continue;
+    vec3 vel = sign(w)*vec3(-sin(an), 0.0, cos(an)), rw = vec3(vel.z, 0.0, -vel.x);
+    float flap = sin(gT*8.5+h.w*20.0);
+    vec2 q = vec2(abs(dot(off, rw)), off.y);
+    float dw = min(sdSeg(q, vec2(0.0,0.0), vec2(0.42, 0.16*flap)), sdSeg(q, vec2(0.42, 0.16*flap), vec2(0.9, -0.04+0.34*flap)));
+    float sd = min(dw-(0.05+0.03*(1.0-q.x/0.9)), length(q*vec2(1.0,1.7))-0.1);
+    float cov = clamp(0.5-sd/px, 0.0, 1.0)*min(1.0, (0.4/px)*(0.4/px));
+    vec3 bc = vec3(0.16,0.14,0.13)*(amb+uKeyCol*0.05);
+    col = mix(col, applyFog(bc, ro, rd, tc), cov*day*0.9);
+  }
+}
+vec3 glows(vec3 ro, vec3 rd, float tHit){
+  vec3 blue = vec3(0.25,0.68,1.0);
+  vec3 g = blue*halo(ro, rd, tHit, vec3(0.0,-402.0,0.0), 95.0)*(0.06+0.35*uNight)*uCrystal;
+  g += blue*halo(ro, rd, tHit, vec3(0.0,336.0,0.0), 22.0)*(0.03+0.5*uNight)*uCrystal;
+  // 王宮のまわりに漂う金の粒。ときどき強くきらめく
+  vec3 mcol = mix(vec3(1.0,0.84,0.5)*(0.35+uKeyCol*0.05), vec3(1.0,0.72,0.38)*0.9, uNight);
+  for (int i=0;i<NMOTE;i++){
+    vec4 h = hash42(vec2(float(i)*2.71, 4.4));
+    float an = h.x*TAU+gT*(0.02+0.03*h.w), rr = 55.0+140.0*sqrt(h.y);
+    vec3 mp = vec3(cos(an)*rr, 120.0+170.0*h.z+6.0*sin(gT*0.3+h.w*9.0), sin(an)*rr);
+    float tw = 0.5+0.5*sin(gT*(1.5+2.5*h.w)+h.x*40.0); tw *= tw; tw *= tw; tw *= tw;
+    g += mcol*pointGlow(ro, rd, tHit, mp, 0.15, 12.0*tw);
+  }
+  if (uLantOn > 0.0) {
+    vec3 lg = vec3(0.0);
+    for (int i=0;i<NLANT;i++){
+      vec4 h = hash42(vec2(float(i)*1.31, 7.7));
+      float age = gT-(uLantT0+h.z*12.0);
+      if (age <= 0.0) continue;
+      float an = h.x*TAU, rr = 70.0+340.0*sqrt(h.y);
+      vec3 lp = vec3(cos(an)*rr+sin(gT*0.23+float(i))*5.0+age*2.2, groundY(rr)+8.0+age*(4.5+4.0*h.w), sin(an)*rr+cos(gT*0.19+float(i)*1.3)*5.0+age*0.8);
+      vec3 lc = mix(vec3(1.0,0.45,0.14), vec3(1.0,0.70,0.32), fract(h.y*13.7));
+      lg += lc*pointGlow(ro, rd, tHit, lp, 0.7, 260.0*smoothstep(0.0, 2.5, age)*(0.7+0.6*fract(h.w*7.1))*(0.85+0.15*sin(gT*7.0+float(i))));
+    }
+    g += lg*uLantOn;
+  }
+  if (uNight > 0.01) {
+    // 頂の浮遊結晶から空へ立つ光の柱
+    vec3 w0 = ro-vec3(0.0,345.0,0.0); float bb = rd.y, dd = dot(rd, w0), den = 1.0-bb*bb;
+    if (den > 1e-4) { float tr = (bb*w0.y-dd)/den, s2 = w0.y+tr*bb; // 光線上と柱上の最も近い点
+      if (tr > 0.0 && tr < tHit && s2 > 0.0) { vec3 cp = ro+rd*tr; float dl = length(cp.xz);
+        g += blue*exp(-dl*dl/(2.0*3.5*3.5))*exp(-s2/2200.0)*0.55*uNight*uCrystal; } }
+    for (int i=0;i<7;i++){ vec4 s = isletState(i); g += vec3(1.0,0.62,0.3)*pointGlow(ro, rd, tHit, s.xyz+vec3(0.0,6.0*s.w,0.0), 2.5, 900.0*s.w)*uNight; }
+    for (int i=0;i<4;i++){
+      vec3 fw; vec3 c = shipPos(i, fw);
+      g += vec3(1.0,0.6,0.3)*(pointGlow(ro, rd, tHit, c+fw*50.0+vec3(0.0,3.0,0.0), 0.8, 300.0)+pointGlow(ro, rd, tHit, c-fw*22.0+vec3(0.0,12.0,0.0), 0.8, 220.0))*uNight;
+    }
+  }
+  return g;
+}
+
+// ---------------------------------------------------------------- 空：表の色＋巻雲、太陽、細い月、星
+vec3 stars(vec3 rd){
+  vec3 g = rd*380.0, id = floor(g), f = g-id-0.5;
+  float h = hash31(id); if (h < 0.9935) return vec3(0.0);
+  vec3 off = (hash33(id+3.1)-0.5)*0.7;
+  float b = (h-0.9935)/0.0065;
+  vec3 tint = mix(vec3(1.0,0.85,0.7), vec3(0.75,0.85,1.0), hash31(id+7.7));
+  return tint*b*b*1.6*exp(-dot(f-off, f-off)*40.0)*smoothstep(-0.01, 0.1, rd.y);
+}
+vec3 skyBG(vec3 rd){
+  vec3 c = skyTex(rd, 0.0);
+  if (rd.y > 0.0) {
+    vec2 uv = rd.xz*(6500.0/max(rd.y, 0.02))*0.00012+vec2(uCloudShift*2.0, 0.0);
+    vec2 st = vec2(uv.x*0.6+uv.y*0.8, -uv.x*0.8+uv.y*0.6);
+    float cov = smoothstep(0.52, 0.86, fbm2(vec2(st.x*0.6, st.y*3.2)))*smoothstep(0.0, 0.12, rd.y)*0.75;
+    vec3 cl = uSunCol*0.05*(0.6+1.4*pow(max(dot(rd, uSunDir), 0.0), 4.0))+skyTex(vec3(0.0,1.0,0.0), 5.0)*1.3;
+    c = mix(c, cl, cov);
+  }
+  float cs = dot(rd, uSunDir), sr = 0.0085;
+  if (cs > cos(sr*1.2)) { float x = acos(min(cs, 1.0))/sr; c += uSunDisc*smoothstep(1.05, 0.95, x)*(0.55+0.45*sqrt(max(1.0-x*x, 0.0))); }
+  float cm = dot(rd, uMoonDir), mr = 0.0075;
+  if (cm > cos(mr*1.3)) {
+    vec3 mu = normalize(cross(uMoonDir, vec3(0.0,1.0,0.0))), mv = cross(mu, uMoonDir);
+    vec2 q = vec2(dot(rd, mu), dot(rd, mv))/mr; float r2 = dot(q,q);
+    if (r2 < 1.0) {
+      vec3 nm = normalize(q.x*mu+q.y*mv-sqrt(1.0-r2)*uMoonDir);
+      float lit = max(dot(nm, uSunDir), 0.0);
+      vec3 mc = vec3(1.0,0.95,0.86)*(lit*2.6+0.015)*(0.85+0.15*vnoise(q*6.0));
+      c = mix(c, mc+c*0.3, smoothstep(1.0, 0.9, r2)*(0.25+0.75*uStars));
+    }
+  }
+  c += vec3(0.55,0.65,0.9)*0.035*exp(-(1.0-cm)*2500.0)*uStars;
+  if (uStars > 0.001 && rd.y > -0.01) c += stars(rd)*uStars;
+  return c;
+}
+
+vec4 render(vec3 ro, vec3 rd){
+  float tHit, id;
+  vec3 col; float vis = 0.0;
+  if (traceScene(ro, rd, 7000.0, PSTEPS, tHit, id)) {
+    vec3 p = ro+rd*tHit;
+    gFoot = tHit*uPixAng;
+    col = shadeFull(p, calcNormal(p, tHit), rd, id, tHit);
+    col = applyFog(col, ro, rd, tHit);
+  } else { col = skyBG(rd); vis = 1.0; tHit = 1e6; }
+  waterfalls(ro, rd, tHit, col);
+  birds(ro, rd, tHit, col);
+  vec4 cl = clouds(ro, rd, tHit);
+  col = cl.rgb+cl.a*col; vis *= cl.a;
+  col += glows(ro, rd, tHit)*mix(1.0, cl.a, 0.8);
+  return vec4(col, vis);
+}
+
+void main(){
+  seedRng(gl_FragCoord.xy, uFrame, uPass);
+  vec3 sum = vec3(0.0); float vis = 0.0;
+  for (int s=0;s<uSpp;s++){
+    float k = 1.0-rnd()*uShutter;
+    gT = uTime-(1.0-k)*uDt;
+    vec3 cp = mix(uCamPos[0], uCamPos[1], k);
+    vec3 cr = normalize(mix(uCamR[0], uCamR[1], k)), cu = normalize(mix(uCamU[0], uCamU[1], k)), cf = normalize(mix(uCamF[0], uCamF[1], k));
+    vec4 lens = mix(uCamLens[0], uCamLens[1], k);
+    vec2 jit = rnd2()+rnd2()-1.0;
+    vec2 ndc = ((gl_FragCoord.xy+jit*0.75)/uRes)*2.0-1.0; ndc.x *= uRes.x/uRes.y;
+    vec3 rd = normalize(cf+(ndc.x*cr+ndc.y*cu)*lens.x), ro = cp;
+    if (lens.z > 0.0) { vec3 fp = cp+rd*(lens.y/dot(rd, cf)); vec2 dk = rndDisk()*lens.z; ro = cp+cr*dk.x+cu*dk.y; rd = normalize(fp-ro); }
+    vec4 c = render(ro, rd);
+    sum += min(c.rgb, vec3(40.0)); vis += c.a;
+  }
+  o = vec4(sum, vis);
+}
+`;
+
+// 空の表：大気の一回散乱（レイリー＋ミー、地球の影つき）。地平線より下は雲海の明るさに置き換える。
+const SKY_FS = `
+in vec2 vUv; out vec4 o;
+uniform vec3 uSunDir, uSea; uniform float uNight, uSkyGain, uCamY;
+const float PI = 3.14159265, TAU = 6.28318531;
+vec2 rsi(vec3 r0, vec3 rd, float sr){ float b = 2.0*dot(rd, r0), l = length(r0), c = (l-sr)*(l+sr), d = b*b-4.0*c; if (d < 0.0) return vec2(1e9,-1e9); d = sqrt(d); return vec2((-b-d)*0.5, (-b+d)*0.5); }
+vec3 atmo(vec3 r, vec3 s){
+  const float Rp = 6371e3, Ra = 6471e3, kM = 21e-6, HR = 8e3, HM = 1.2e3, g = 0.76;
+  const vec3 kR = vec3(5.5e-6, 13.0e-6, 22.4e-6);
+  vec3 r0 = vec3(0.0, Rp+3000.0, 0.0);
+  vec2 pa = rsi(r0, r, Ra);
+  float tEnd = pa.y;
+  vec2 pg = rsi(r0, r, Rp);
+  if (pg.x <= pg.y && pg.x > 0.0) tEnd = min(tEnd, pg.x);
+  float ds = tEnd/20.0, tt = 0.0, odR = 0.0, odM = 0.0;
+  vec3 sR = vec3(0.0), sM = vec3(0.0);
+  float mu = dot(r, s), mumu = mu*mu, gg = g*g;
+  float pR = 3.0/(16.0*PI)*(1.0+mumu);
+  float pM = 3.0/(8.0*PI)*((1.0-gg)*(mumu+1.0))/(pow(1.0+gg-2.0*mu*g, 1.5)*(2.0+gg));
+  for (int i=0;i<20;i++){
+    vec3 x = r0+r*(tt+ds*0.5);
+    float h = length(x)-Rp, dR = exp(-h/HR)*ds, dM = exp(-h/HM)*ds;
+    odR += dR; odM += dM;
+    vec2 lg = rsi(x, s, Rp);
+    if (!(lg.x <= lg.y && lg.x > 0.0)) {
+      float ls = rsi(x, s, Ra).y/8.0, lt = 0.0, lR = 0.0, lM = 0.0;
+      for (int j=0;j<8;j++){ vec3 y = x+s*(lt+ls*0.5); float hh = length(y)-Rp; lR += exp(-hh/HR)*ls; lM += exp(-hh/HM)*ls; lt += ls; }
+      vec3 att = exp(-(kM*1.1*(odM+lM)+kR*(odR+lR)));
+      sR += dR*att; sM += dM*att;
+    }
+    tt += ds;
+  }
+  return 22.0*(pR*kR*sR+pM*kM*sM);
+}
+void main(){
+  float az = (vUv.x-0.5)*TAU, s = vUv.y*2.0-1.0, el = sign(s)*s*s*PI*0.5;
+  vec3 d = vec3(cos(el)*cos(az), sin(el), cos(el)*sin(az));
+  vec3 c = atmo(d, uSunDir)*uSkyGain;
+  c += vec3(0.0010,0.0016,0.0034)*(0.5+0.5*clamp(d.y*2.0+0.6, 0.0, 1.0))*uNight;
+  float se = uSunDir.y, tw = smoothstep(-0.25, -0.02, se)*(1.0-smoothstep(-0.02, 0.08, se));
+  float ts = pow(max(dot(normalize(d.xz+1e-5), normalize(uSunDir.xz)), 0.0), 3.0)*exp(-max(d.y, 0.0)*7.0);
+  c += mix(vec3(0.010,0.019,0.048), vec3(0.075,0.040,0.030), ts)*tw*(1.0-0.5*max(d.y, 0.0));
+  float hs = max(uCamY+620.0, 2.0);                       // 雲海の上面からの高さ
+  float dip = -sqrt(2.0*hs/6.371e6);
+  float w = smoothstep(dip+0.003, dip-0.012, d.y);
+  if (w > 0.0) {
+    float dist = hs/max(-d.y, 0.004);
+    float T = exp(-dist/26000.0);
+    c = mix(c, uSea*T+c*(1.0-T), w);
+  }
+  o = vec4(c, 1.0);
+}
+`;
+
+// 足し合わせた画素を平均にする（a は空が見えた割合）
+const RESOLVE_FS = `
+in vec2 vUv; out vec4 o; uniform sampler2D uAccum; uniform float uInvN;
+void main(){ vec4 a = texture(uAccum, vUv); o = vec4(a.rgb*uInvN, a.a*uInvN); }
+`;
+// 光の筋（太陽の画面位置へ向かう放射状のぼかし）。半分の解像度で計算する
+const RAYSRC_FS = `
+in vec2 vUv; out vec4 o; uniform sampler2D uTex; uniform vec2 uSun; uniform float uAspect;
+void main(){ vec4 c = texture(uTex, vUv); vec2 d = (vUv-uSun)*vec2(uAspect, 1.0); float f = exp(-dot(d,d)*14.0);
+  vec3 b = max(c.rgb-vec3(0.6), vec3(0.0));
+  o = vec4(b*c.a*f, 1.0); }
+`;
+const RAYBLUR_FS = `
+in vec2 vUv; out vec4 o; uniform sampler2D uTex; uniform vec2 uSun; uniform float uJit;
+void main(){
+  vec2 dv = (uSun-vUv)/64.0; vec2 uv = vUv+dv*uJit; vec3 s = vec3(0.0); float w = 1.0;
+  for (int i=0;i<64;i++){ s += texture(uTex, uv).rgb*w; w *= 0.975; uv += dv; }
+  o = vec4(s/32.0, 1.0);
+}
+`;
+const ADD_FS = `
+in vec2 vUv; out vec4 o; uniform sampler2D uTex; uniform float uGain;
+void main(){ o = vec4(texture(uTex, vUv).rgb*uGain, 0.0); }
+`;
+
+// きらめき：明るい点だけを取り出す（半分の解像度。細い光も落とさないよう 4 点の最大）
+const GLINTSRC_FS = `
+in vec2 vUv; out vec4 o; uniform sampler2D uTex; uniform float uThr; uniform vec2 uTexel;
+void main(){
+  vec3 c = max(max(texture(uTex, vUv+uTexel*vec2(0.5,0.5)).rgb, texture(uTex, vUv-uTexel*vec2(0.5,0.5)).rgb), max(texture(uTex, vUv+uTexel*vec2(0.5,-0.5)).rgb, texture(uTex, vUv+uTexel*vec2(-0.5,0.5)).rgb));
+  float l = dot(c, vec3(0.2126,0.7152,0.0722));
+  o = vec4(c*max(l-uThr, 0.0)/max(l, 1e-4), 1.0);
+}
+`;
+// 十字の光芒（左右上下に、だんだん弱くなる 24 段）
+const GLINT_FS = `
+in vec2 vUv; out vec4 o; uniform sampler2D uTex; uniform vec2 uTexel;
+void main(){
+  vec3 s = vec3(0.0);
+  for (int k=1;k<=18;k++){ float w = exp(-float(k)*0.26); vec2 d = uTexel*float(k)*1.4;
+    s += (texture(uTex, vUv+vec2(d.x,0.0)).rgb+texture(uTex, vUv-vec2(d.x,0.0)).rgb+texture(uTex, vUv+vec2(0.0,d.y)).rgb+texture(uTex, vUv-vec2(0.0,d.y)).rgb)*w; }
+  o = vec4(s, 1.0);
+}
+`;
+
+return { SHADE_GLSL, SKY_FS, RESOLVE_FS, RAYSRC_FS, RAYBLUR_FS, ADD_FS, GLINTSRC_FS, GLINT_FS };
+})();
+// ---- src/project/outo/renderer.js
+__M["src/project/outo/renderer.js"] = (function(){
+// 雲上の王都：1 コマを描く。空の表 → 光線追跡（数サンプルずつ加算）→ 平均 → 光の筋。
+// 書き出し（scenes.js）と、ブラウザで眺める viewer の両方から使う。
+const { GLSL_HEAD, GLSL_RNG, GLSL_NOISE } = __M["src/engine/glsl_common.js"];
+const { camBasis } = __M["src/engine/gl.js"];
+const { SCENE_GLSL } = __M["src/project/outo/scene_glsl.js"];
+const { SHADE_GLSL, SKY_FS, RESOLVE_FS, RAYSRC_FS, RAYBLUR_FS, ADD_FS, GLINTSRC_FS, GLINT_FS } = __M["src/project/outo/shade_glsl.js"];
+
+const UNIFORMS = `
+in vec2 vUv; out vec4 o;
+uniform vec2 uRes; uniform float uTime, uDt, uShutter; uniform int uFrame, uPass, uSpp;
+uniform vec3 uCamPos[2]; uniform vec3 uCamR[2]; uniform vec3 uCamU[2]; uniform vec3 uCamF[2]; uniform vec4 uCamLens[2];
+uniform sampler2D uSky;
+uniform vec3 uSunDir, uSunCol, uSunDisc, uKeyDir, uKeyCol, uMoonDir;
+uniform float uNight, uWave, uLantT0, uLantOn, uStars, uPixAng, uFogDen, uCloudShift, uCrystal;
+`;
+
+const QUALITY = {
+  high:    { PSTEPS: 300, SSTEPS: 72, RSTEPS: 110, CSTEPS: 128, DETAIL: 1, REFL: 1, NLANT: 300, NMOTE: 140 },
+  preview: { PSTEPS: 220, SSTEPS: 48, RSTEPS: 70,  CSTEPS: 90,  DETAIL: 1, REFL: 1, NLANT: 160, NMOTE: 100 },
+  live:    { PSTEPS: 170, SSTEPS: 32, RSTEPS: 50,  CSTEPS: 64,  DETAIL: 1, REFL: 1, NLANT: 120, NMOTE: 70 },
+};
+
+function mainSource(q) {
+  const defs = Object.entries(q).map(([k, v]) => `#define ${k} ${v}`).join('\n');
+  return [GLSL_HEAD, defs, UNIFORMS, GLSL_RNG, GLSL_NOISE, SCENE_GLSL, SHADE_GLSL].join('\n');
+}
+
+function skyTarget(gl, w, h) {
+  const levels = Math.floor(Math.log2(Math.max(w, h))) + 1;
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, levels, gl.RGBA16F, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('空の表の FBO が不完全');
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { fb, tex, w, h };
+}
+
+// 太陽の方向を画面座標（0..1）へ。カメラの後ろなら null
+function sunScreen(cam, d, aspect) {
+  const { f, r, u } = camBasis(cam);
+  const z = d[0] * f[0] + d[1] * f[1] + d[2] * f[2]; if (z <= 0.05) return null;
+  const th = Math.tan((cam.fov * Math.PI / 180) / 2);
+  const x = (d[0] * r[0] + d[1] * r[1] + d[2] * r[2]) / (z * th * aspect), y = (d[0] * u[0] + d[1] * u[1] + d[2] * u[2]) / (z * th);
+  return [x * 0.5 + 0.5, y * 0.5 + 0.5];
+}
+
+function createCity(glx, { W, H, quality = 'high', log = () => {} }) {
+  const gl = glx.gl, Q = QUALITY[quality] || QUALITY.high;
+  let t0 = performance.now();
+  const prog = glx.program('city:' + quality, mainSource(Q));
+  log(`main shader compiled in ${((performance.now() - t0) / 1000).toFixed(1)}s (${quality})`);
+  const skyP = glx.program('city-sky', GLSL_HEAD + SKY_FS), resP = glx.program('city-resolve', GLSL_HEAD + RESOLVE_FS);
+  const srcP = glx.program('city-raysrc', GLSL_HEAD + RAYSRC_FS), blurP = glx.program('city-rayblur', GLSL_HEAD + RAYBLUR_FS), addP = glx.program('city-add', GLSL_HEAD + ADD_FS);
+  const gsrcP = glx.program('city-glintsrc', GLSL_HEAD + GLINTSRC_FS), glintP = glx.program('city-glint', GLSL_HEAD + GLINT_FS);
+  // 強い光の点に、十字の光芒をつける（きらめき）
+  const glints = (st, out) => { const g = st.grade || {}, k = g.glint ?? 0; if (k <= 0) return;
+    glx.draw(gsrcP, hA, { uTex: out, uThr: 3.2 / (g.exposure || 1), uTexel: [1 / out.w, 1 / out.h] });
+    glx.draw(glintP, hB, { uTex: hA, uTexel: [1 / hA.w, 1 / hA.h] });
+    glx.draw(addP, out, { uTex: hB, uGain: k }, { blend: 'add' }); };
+  const sky = skyTarget(gl, 512, 256);
+  let accum = null, hA = null, hB = null, size = [0, 0];
+  const ensure = (w, h) => {
+    if (size[0] === w && size[1] === h) return;
+    accum = glx.target(w, h, { fmt: 'rgba16f' });
+    hA = glx.target(Math.max(2, w >> 1), Math.max(2, h >> 1)); hB = glx.target(Math.max(2, w >> 1), Math.max(2, h >> 1));
+    size = [w, h];
+  };
+  ensure(W, H);
+
+  function drawSky(st) {
+    glx.draw(skyP, sky, { uSunDir: st.sunDir, uSea: st.sea, uNight: st.night, uSkyGain: 2.0, uCamY: st.cam1.pos[1] });
+    gl.bindTexture(gl.TEXTURE_2D, sky.tex); gl.generateMipmap(gl.TEXTURE_2D);
+  }
+  function uniforms(st, w, h, frame) {
+    const b0 = camBasis(st.cam0), b1 = camBasis(st.cam1);
+    const lens = (c) => [Math.tan((c.fov * Math.PI / 180) / 2), c.focus || 100, c.aperture || 0, 0];
+    return {
+      uRes: [w, h], uTime: st.t, uDt: st.dt, uShutter: st.shutter ?? 0.5, uFrame: frame,
+      uCamPos: new Float32Array([...st.cam0.pos, ...st.cam1.pos]), uCamR: new Float32Array([...b0.r, ...b1.r]), uCamU: new Float32Array([...b0.u, ...b1.u]), uCamF: new Float32Array([...b0.f, ...b1.f]),
+      uCamLens: new Float32Array([...lens(st.cam0), ...lens(st.cam1)]), uSky: sky,
+      uSunDir: st.sunDir, uSunCol: st.sunCol, uSunDisc: st.sunDisc, uKeyDir: st.keyDir, uKeyCol: st.keyCol, uMoonDir: st.moonDir,
+      uNight: st.night, uWave: st.wave, uLantT0: st.lantT0, uLantOn: st.lantOn, uStars: st.stars,
+      uPixAng: 2 * Math.tan((st.cam1.fov * Math.PI / 180) / 2) / h, uFogDen: st.fogDen, uCloudShift: st.cloudShift, uCrystal: st.crystal,
+    };
+  }
+
+  // 1 コマを out（RGBA16F。rgb は光の量、a は空が見えた割合）へ描く。
+  // spp：1 画素あたりのサンプル数。tiles：1 回の描画を横帯に分ける数（GPU の時間切れを避ける）。
+  function render(st, out, { spp = 8, frame = 0, perPass = 2, tiles = 2, sync = true } = {}) {
+    const w = out.w, h = out.h; ensure(w, h);
+    drawSky(st);
+    glx.clear(accum, 0, 0, 0, 0);
+    const u = uniforms(st, w, h, frame);
+    const passes = Math.max(1, Math.round(spp / perPass)); u.uSpp = perPass;
+    for (let i = 0; i < passes; i++) {
+      u.uPass = i;
+      for (let k = 0; k < tiles; k++) {
+        const y0 = Math.floor(h * k / tiles), y1 = Math.floor(h * (k + 1) / tiles);
+        glx.draw(prog, accum, u, { blend: 'add', viewport: [0, y0, w, y1 - y0] });
+        if (sync) gl.finish();
+      }
+    }
+    glx.draw(resP, out, { uAccum: accum, uInvN: 1 / (passes * perPass) });
+    // 光の筋
+    const s = sunScreen(st.cam1, st.sunDir, w / h), gain = (st.grade && st.grade.rays) ?? 0.45;
+    if (s && gain > 0 && s[0] > -0.6 && s[0] < 1.6 && s[1] > -0.6 && s[1] < 1.6) {
+      glx.draw(srcP, hA, { uTex: out, uSun: s, uAspect: w / h });
+      glx.draw(blurP, hB, { uTex: hA, uSun: s, uJit: (frame * 0.618) % 1 });
+      glx.draw(addP, out, { uTex: hB, uGain: gain }, { blend: 'add' });
+    }
+    glints(st, out);
+    return { passes, sun: s };
+  }
+  // ブラウザで眺める用：1 回に perPass サンプルずつ足していく（止まっている間だけ画が締まっていく）
+  let acc = 0;
+  function accumulate(st, out, { reset = false, frame = 0, perPass = 1, rays = true } = {}) {
+    const w = out.w, h = out.h;
+    if (size[0] !== w || size[1] !== h) { ensure(w, h); reset = true; }
+    if (reset) { drawSky(st); glx.clear(accum, 0, 0, 0, 0); acc = 0; }
+    const u = uniforms(st, w, h, frame); u.uSpp = perPass; u.uPass = acc;
+    glx.draw(prog, accum, u, { blend: 'add' });
+    acc += perPass;
+    glx.draw(resP, out, { uAccum: accum, uInvN: 1 / acc });
+    const s = sunScreen(st.cam1, st.sunDir, w / h), gain = (st.grade && st.grade.rays) ?? 0.45;
+    if (rays && s && gain > 0 && s[0] > -0.6 && s[0] < 1.6 && s[1] > -0.6 && s[1] < 1.6) {
+      glx.draw(srcP, hA, { uTex: out, uSun: s, uAspect: w / h });
+      glx.draw(blurP, hB, { uTex: hA, uSun: s, uJit: (acc * 0.618) % 1 });
+      glx.draw(addP, out, { uTex: hB, uGain: gain }, { blend: 'add' });
+    }
+    glints(st, out);
+    return acc;
+  }
+  return { render, accumulate, prog, Q, sky };
+}
+
+return { QUALITY, mainSource, createCity };
+})();
+// ---- src/engine/camera.js
+__M["src/engine/camera.js"] = (function(){
+// カメラの経路。鍵（時刻・位置・注視点・画角・絞り）を単調 3 次補間（Fritsch–Carlson）でつなぐ。
+// 行き過ぎがなく、止まっている区間と移動する区間が、速度の急変なしにつながる。
+const { V } = __M["src/engine/gl.js"];
+
+function pchip(xs, ys) {
+  const n = xs.length; if (n === 1) return () => ys[0];
+  const d = [], m = new Array(n);
+  for (let i = 0; i < n - 1; i++) d[i] = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]);
+  m[0] = d[0]; m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (2 * d[i - 1] * d[i]) / (d[i - 1] + d[i]);
+  return (x) => {
+    if (x <= xs[0]) return ys[0]; if (x >= xs[n - 1]) return ys[n - 1];
+    let i = 0; while (x > xs[i + 1]) i++;
+    const h = xs[i + 1] - xs[i], s = (x - xs[i]) / h, s2 = s * s, s3 = s2 * s;
+    return (2 * s3 - 3 * s2 + 1) * ys[i] + (s3 - 2 * s2 + s) * h * m[i] + (-2 * s3 + 3 * s2) * ys[i + 1] + (s3 - s2) * h * m[i + 1];
+  };
+}
+
+// keys: [{ t, p:[x,y,z], g:[x,y,z], fov, ap }]。sway は手持ちのような揺れの大きさ（m）。0 で固定。
+function cameraPath(keys, { sway = 0.012 } = {}) {
+  const kt = keys.map((k) => k.t);
+  const F = { p: [0, 1, 2].map((i) => pchip(kt, keys.map((k) => k.p[i]))), g: [0, 1, 2].map((i) => pchip(kt, keys.map((k) => k.g[i]))), fov: pchip(kt, keys.map((k) => k.fov ?? 40)), ap: pchip(kt, keys.map((k) => k.ap ?? 0)) };
+  return (t) => {
+    const pos = F.p.map((f) => f(t)), tgt = F.g.map((f) => f(t));
+    pos[0] += sway * (Math.sin(t * 0.9) + 0.5 * Math.sin(t * 2.3 + 1.0)); pos[1] += sway * (Math.sin(t * 1.1 + 2.0) + 0.5 * Math.sin(t * 2.9));
+    return { pos, tgt, fov: F.fov(t), roll: sway * 0.5 * Math.sin(t * 0.7), focus: V.len(V.sub(tgt, pos)), aperture: F.ap(t) };
+  };
+}
+
+// 注視点の周りを回る簡単な経路（場面 1 つぶんの見せ方に使う）
+function orbit({ center = [0, 1.5, 0], radius = 8, height = 2.2, a0 = -0.5, a1 = 0.5, t0 = 0, t1 = 6, fov = 40, ap = 0.01 }) {
+  return (t) => { const k = Math.min(1, Math.max(0, (t - t0) / (t1 - t0))), e = k * k * (3 - 2 * k), a = a0 + (a1 - a0) * e;
+    const pos = [center[0] + Math.sin(a) * radius, height + 0.25 * Math.sin(t * 0.6), center[2] - Math.cos(a) * radius];
+    return { pos, tgt: center, fov, roll: 0, focus: V.len(V.sub(center, pos)), aperture: ap }; };
+}
+
+return { pchip, cameraPath, orbit };
+})();
+// ---- src/project/outo/director.js
+__M["src/project/outo/director.js"] = (function(){
+// 雲上の王都：カメラ、時刻、光の段取り。映像（ブラウザ）と音（Node）の両方から読む純粋な計算だけを置く。
+// 座標：y が上。島の中心が原点。1 単位 = 1 m。島の半径 420 m、王宮の尖塔の先は y≈340 m。
+const { pchip } = __M["src/engine/camera.js"];
+
+const DURATION = 60;            // 秒
+const DEG = Math.PI / 180;
+const SUN_AZ = -125 * DEG;                      // 太陽の方角（島から見て -x,-z 側）
+const MOON_AZ = SUN_AZ + 0.36, MOON_EL = 9 * DEG;  // 日没後の西の空に出る細い月
+
+// ---- 太陽の高さ（度）。黄金の時間 → 日没 → 青の時間 → 夜
+const EL = { t: [0, 12, 34, 46, 54, 60], v: [9.0, 8.0, 5.0, -1.0, -7.5, -9.5] };
+const elF = pchip(EL.t, EL.v);
+const sunElev = (t) => elF(t);
+const dirAt = (az, el) => [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)];
+const sunDir = (t) => dirAt(SUN_AZ, sunElev(t) * DEG);
+const moonDir = () => dirAt(MOON_AZ, MOON_EL);
+
+// ---- 大気を通った日光の色（空の表を作るシェーダーと同じ係数）。観測者は高度 3000 m。
+const RP = 6371e3, RA = 6471e3, H0 = 3000, KR = [5.5e-6, 13.0e-6, 22.4e-6], KM = 21e-6, HR = 8e3, HM = 1.2e3;
+function rsi(o, d, R) { const b = 2 * (o[0] * d[0] + o[1] * d[1] + o[2] * d[2]), c = o[0] * o[0] + o[1] * o[1] + o[2] * o[2] - R * R, D = b * b - 4 * c; if (D < 0) return null; const s = Math.sqrt(D); return [(-b - s) / 2, (-b + s) / 2]; }
+function transmittance(d) {
+  const o = [0, RP + H0, 0], g = rsi(o, d, RP);
+  if (g && g[0] > 0) return [0, 0, 0];
+  const L = rsi(o, d, RA)[1], N = 64, ds = L / N; let r = 0, m = 0;
+  for (let i = 0; i < N; i++) { const s = (i + 0.5) * ds, x = [d[0] * s, o[1] + d[1] * s, d[2] * s], h = Math.hypot(x[0], x[1], x[2]) - RP; r += Math.exp(-h / HR) * ds; m += Math.exp(-h / HM) * ds; }
+  return KR.map((k) => Math.exp(-(k * r + KM * 1.1 * m)));
+}
+const sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+// ---- カメラ：円筒座標（半径・方位角・高さ）で補間し、周回でも半径が痩せないようにする
+const P = (r, azDeg, y) => ({ r, az: azDeg, y });
+const CAM = [
+  { t: 0,  c: P(2250, -86, -655), g: [0, -520, 0], fov: 34 },
+  { t: 3.5, c: P(2120, -84, -430), g: [0, -240, 0], fov: 32 },
+  { t: 7,  c: P(1950, -81, -150), g: [0, -60, 0],  fov: 30 },
+  { t: 12, c: P(1650, -76, 15),   g: [0, -5, 0],   fov: 33 },
+  { t: 17, c: P(1200, -71, 55),   g: [0, 25, 0],   fov: 37 },
+  { t: 22, c: P(860, -66, 88),    g: [0, 60, 0],   fov: 42 },
+  { t: 26, c: P(610, -62, 94),    g: [0, 95, 0],   fov: 46 },
+  { t: 29, c: P(440, -60, 86),    g: [0, 120, 0],  fov: 50 },
+  { t: 32, c: P(305, -57, 106),   g: [0, 160, 0],  fov: 52 },
+  { t: 35, c: P(250, -48, 150),   g: [0, 200, 0],  fov: 50 },
+  { t: 38, c: P(240, -34, 178),   g: [0, 222, 0],  fov: 48 },
+  { t: 42, c: P(235, -8, 196),    g: [0, 228, 0],  fov: 48 },
+  { t: 46, c: P(250, 22, 214),    g: [0, 225, 0],  fov: 48 },
+  { t: 50, c: P(480, 36, 280),    g: [0, 190, 0],  fov: 46 },
+  { t: 55, c: P(860, 44, 330),    g: [0, 150, 0],  fov: 42 },
+  { t: 60, c: P(1180, 47, 300),   g: [0, 120, 0],  fov: 42 },
+];
+const kt = CAM.map((k) => k.t);
+const cF = { r: pchip(kt, CAM.map((k) => k.c.r)), az: pchip(kt, CAM.map((k) => k.c.az)), y: pchip(kt, CAM.map((k) => k.c.y)),
+  gx: pchip(kt, CAM.map((k) => k.g[0])), gy: pchip(kt, CAM.map((k) => k.g[1])), gz: pchip(kt, CAM.map((k) => k.g[2])), fov: pchip(kt, CAM.map((k) => k.fov)) };
+function camera(t) {
+  const r = cF.r(t), az = cF.az(t) * DEG, y = cF.y(t);
+  const pos = [r * Math.cos(az), y, r * Math.sin(az)];
+  // 手持ちのような、ごく小さな揺れ（大きな空間なので数十 cm）
+  pos[0] += 0.35 * Math.sin(t * 0.43) + 0.15 * Math.sin(t * 1.1 + 1.0); pos[1] += 0.3 * Math.sin(t * 0.37 + 2.0);
+  const tgt = [cF.gx(t), cF.gy(t), cF.gz(t)];
+  const dist = Math.hypot(tgt[0] - pos[0], tgt[1] - pos[1], tgt[2] - pos[2]);
+  return { pos, tgt, fov: cF.fov(t), roll: 0.004 * Math.sin(t * 0.29), focus: dist, aperture: 0 };
+}
+
+// ---- 1 コマ分の状態。renderer.js が uniform に流し込む。
+function frameState(t, dt = 1 / 24) {
+  const el = sunElev(t), sd = sunDir(t), tr = transmittance(sd);
+  const vis = sstep(-1.6, 0.6, el);                       // 雲海の地平線に沈む
+  const SUN_E = 20.0, warm = sstep(4, 30, el), tint = [1.0, 0.86 + 0.14 * warm, 0.66 + 0.34 * warm]; // 夕方の光を少し暖かく寄せる
+  const sunCol = tr.map((x, i) => x * SUN_E * vis * tint[i]);
+  const night = sstep(3.0, -6.0, el);
+  const md = moonDir(), moonCol = [0.020, 0.030, 0.050].map((x) => x * sstep(-1.0, -7.0, el));
+  const useSun = vis > 0.03;
+  const key = useSun ? { dir: sd, col: sunCol } : { dir: md, col: moonCol };
+  const disc = tr.map((x) => x * 900 * vis);
+  // 雲海の上面のおおよその明るさ（空の表の地平線より下に使う）
+  const sea = [0, 1, 2].map((i) => sunCol[i] * Math.max(sd[1], 0) * 0.85 / Math.PI + [0.06, 0.09, 0.14][i] * (1 - night) * 0.9 + [0.004, 0.006, 0.012][i] * night);
+  // 露出：夜に向けて上げる。灯りが映える程度にとどめる
+  const exposure = 0.34 + 1.0 * sstep(1.0, -11.0, el);
+  return {
+    t, dt, el, sunDir: sd, sunCol, sunDisc: disc, keyDir: key.dir, keyCol: key.col, moonDir: md,
+    night, wave: Math.max(0, (t - 38.5) * 62), lantT0: 41.0, lantOn: sstep(40.5, 44, t), stars: sstep(-3.5, -11, el), crystal: 1.0,
+    fogDen: 1 / 28000, cloudShift: t * 0.0045, sea,
+    cam0: camera(Math.max(0, t - dt)), cam1: camera(t),
+    grade: { exposure, bloom: 0.07 + 0.11 * night, vignette: 0.32, grain: 0.018, ca: 0.004, sat: 1.12, ovGlow: 0, tonemap: 1, lift: [0, 0, 0], rays: 0.14, glint: 0.022 + 0.012 * night },
+  };
+}
+
+return { DURATION, SUN_AZ, MOON_AZ, MOON_EL, sunElev, sunDir, moonDir, transmittance, camera, frameState };
+})();
+// ---- src/viewer.js
+__M["src/viewer.js"] = (function(){
+// 雲上の王都：ブラウザで眺める版。動画と同じ光線追跡を、その場で少しずつ足して描く。
+// 映画：動画と同じ道筋を自動で飛ぶ。自由：ドラッグで回し、ホイールで寄る。止めると画がだんだん締まる。
+const { GLX, camBasis } = __M["src/engine/gl.js"];
+const { createPost } = __M["src/engine/post.js"];
+const { createCity } = __M["src/project/outo/renderer.js"];
+const { frameState, camera: filmCamera, DURATION } = __M["src/project/outo/director.js"];
+
+const $ = (id) => document.getElementById(id);
+const DEG = Math.PI / 180;
+const BLIT_FS = `#version 300 es
+precision highp float; in vec2 vUv; out vec4 o; uniform sampler2D uTex;
+void main(){ o = vec4(texture(uTex, vUv).rgb, 1.0); }`;
+
+// 自由に見るときの名所。注視点、距離、方位、仰角、時刻（秒）
+const PRESETS = {
+  view:   { label: '全景',     tgt: [0, -40, 0],   dist: 1700, yaw: -78, pitch: 6,   t: 12 },
+  palace: { label: '王宮',     tgt: [0, 225, 0],   dist: 270,  yaw: -40, pitch: 10,  t: 36 },
+  street: { label: '街並み',   tgt: [150, 45, -230], dist: 150, yaw: -62, pitch: 24, t: 28 },
+  under:  { label: '浮遊の底', tgt: [0, -330, 0],  dist: 760,  yaw: -95, pitch: -14, t: 14 },
+  dusk:   { label: '日没',     tgt: [0, 230, 0],   dist: 300,  yaw: 55,  pitch: 6,   t: 43 },
+  night:  { label: '夜景',     tgt: [0, 60, 0],    dist: 1050, yaw: 40,  pitch: 16,  t: 56 },
+};
+
+async function main() {
+  const canvas = $('c');
+  const glx = new GLX(canvas), gl = glx.gl;
+  const blit = glx.program('blit', BLIT_FS);
+  const none = glx.texture({ w: 1, h: 1, data: new Uint8Array([0, 0, 0, 0]) });
+  let lap = null, post = null, hdr = null, rw = 0, rh = 0, lw = 0, lh = 0;
+
+  // ---- 状態
+  const S = { mode: 'film', t: 0, playing: true, quality: 0.75, moveScale: 0.5, changed: true, lastChange: 0,
+    free: { ...PRESETS.palace }, acc: 0, frame: 0 };
+  const markChange = () => { S.changed = true; S.lastChange = performance.now(); };
+
+  function freeCam() {
+    const f = S.free, cp = Math.cos(f.pitch * DEG);
+    const pos = [f.tgt[0] + f.dist * cp * Math.cos(f.yaw * DEG), f.tgt[1] + f.dist * Math.sin(f.pitch * DEG), f.tgt[2] + f.dist * cp * Math.sin(f.yaw * DEG)];
+    return { pos, tgt: f.tgt.slice(), fov: 45, roll: 0, focus: f.dist, aperture: 0 };
+  }
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.min(Math.round(innerWidth * dpr), 2560), h = Math.round(w * innerHeight / innerWidth);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; markChange(); }
+  }
+  function ensureTargets(w, h) {
+    if (w === rw && h === rh) return;
+    rw = w; rh = h; hdr = glx.target(w, h); post = createPost(glx, w, h);
+  }
+
+  // ---- 操作（ドラッグで回す、ホイールとピンチで寄る、Shift＋ドラッグでずらす）
+  const pts = new Map(); let pinch0 = 0;
+  canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.clientX, e.clientY]); if (S.mode === 'film') setMode('free', true); });
+  canvas.addEventListener('pointerup', (e) => { pts.delete(e.pointerId); pinch0 = 0; });
+  canvas.addEventListener('pointercancel', (e) => { pts.delete(e.pointerId); pinch0 = 0; });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pts.has(e.pointerId)) return;
+    const [x0, y0] = pts.get(e.pointerId), dx = e.clientX - x0, dy = e.clientY - y0; pts.set(e.pointerId, [e.clientX, e.clientY]);
+    const f = S.free;
+    if (pts.size >= 2) { const a = [...pts.values()], d = Math.hypot(a[0][0] - a[1][0], a[0][1] - a[1][1]); if (pinch0) f.dist = Math.min(6000, Math.max(25, f.dist * pinch0 / d)); pinch0 = d; }
+    else if (e.shiftKey || e.buttons === 2) {
+      const b = camBasis(freeCam()), k = f.dist * 0.0016;
+      for (let i = 0; i < 3; i++) f.tgt[i] += (-dx * b.r[i] + dy * b.u[i]) * k;
+    } else { f.yaw -= dx * 0.25; f.pitch = Math.max(-80, Math.min(80, f.pitch + dy * 0.2)); }
+    markChange();
+  });
+  canvas.addEventListener('wheel', (e) => { e.preventDefault(); if (S.mode === 'film') setMode('free', true); S.free.dist = Math.min(6000, Math.max(25, S.free.dist * Math.exp(e.deltaY * 0.0012))); markChange(); }, { passive: false });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('dblclick', () => { applyPreset('palace'); });
+
+  // ---- 画面の部品
+  const time = $('time'), tl = $('tlabel'), play = $('play');
+  function setMode(m, keepView = false) {
+    if (m === 'free' && S.mode === 'film' && keepView) { // 映画で見ていた位置から自由へ
+      const c = filmCamera(S.t), d = [c.pos[0] - c.tgt[0], c.pos[1] - c.tgt[1], c.pos[2] - c.tgt[2]], dist = Math.hypot(...d);
+      S.free = { tgt: c.tgt.slice(), dist, yaw: Math.atan2(d[2], d[0]) / DEG, pitch: Math.asin(d[1] / dist) / DEG, t: S.t };
+      S.playing = false;
+    }
+    S.mode = m; $('mFilm').classList.toggle('on', m === 'film'); $('mFree').classList.toggle('on', m === 'free');
+    $('presets').style.display = m === 'free' ? '' : 'none';
+    $('tname').textContent = m === 'film' ? '再生位置' : '時刻';
+    syncPlay(); markChange();
+  }
+  function applyPreset(k) { const p = PRESETS[k]; S.free = { tgt: p.tgt.slice(), dist: p.dist, yaw: p.yaw, pitch: p.pitch }; S.t = p.t; S.playing = false; if (S.mode !== 'free') setMode('free'); syncPlay(); markChange(); }
+  function syncPlay() { play.textContent = S.playing ? '一時停止' : '再生'; }
+  $('mFilm').onclick = () => { setMode('film'); S.playing = true; syncPlay(); };
+  $('mFree').onclick = () => setMode('free', true);
+  play.onclick = () => { S.playing = !S.playing; syncPlay(); markChange(); };
+  time.oninput = () => { S.t = +time.value; markChange(); };
+  $('quality').onchange = (e) => { S.quality = +e.target.value; markChange(); };
+  $('shot').onclick = () => canvas.toBlob((b) => { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = `unjo_no_oto_${S.t.toFixed(1)}s.png`; a.click(); });
+  for (const [k, p] of Object.entries(PRESETS)) { const b = document.createElement('button'); b.textContent = p.label; b.onclick = () => applyPreset(k); $('presets').appendChild(b); }
+  window.addEventListener('keydown', (e) => { if (e.code === 'Space' && e.target === document.body) { e.preventDefault(); play.onclick(); } });
+  window.addEventListener('resize', resize);
+
+  // ---- 光の計算を準備（初回は時間がかかる）
+  resize();
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  lap = createCity(glx, { W: 64, H: 64, quality: 'live' });
+  $('loading').style.display = 'none';
+  setMode('film'); S.playing = true; syncPlay();
+
+  let last = performance.now(), fpsS = 30;
+  function frame(now) {
+    const dt = Math.min(0.1, (now - last) / 1000); last = now; fpsS = fpsS * 0.9 + (1 / Math.max(dt, 1e-3)) * 0.1;
+    resize();
+    if (S.playing) { S.t = (S.t + dt) % DURATION; markChange(); }
+    if (S.playing) time.value = S.t.toFixed(2);
+    tl.textContent = `${S.t.toFixed(1)} 秒`;
+    const moving = S.changed || performance.now() - S.lastChange < 180;
+    // 動いている間は粗く速く、止まったら細かく足していく
+    if (moving) S.moveScale = Math.max(0.28, Math.min(S.quality * 0.75, S.moveScale * (fpsS < 22 ? 0.96 : fpsS > 40 ? 1.03 : 1)));
+    const scale = moving ? S.moveScale : S.quality;
+    const w = Math.max(64, Math.round(canvas.width * scale)), h = Math.max(36, Math.round(canvas.height * scale));
+    ensureTargets(w, h);
+    const st = frameState(S.t, 1 / 24);
+    const cam = S.mode === 'film' ? filmCamera(S.t) : freeCam();
+    st.cam0 = cam; st.cam1 = cam; st.shutter = 0;
+    const reset = S.changed || w !== lw || h !== lh; lw = w; lh = h; S.changed = false;
+    if (reset || S.acc < 256) {
+      S.acc = lap.accumulate(st, hdr, { reset, frame: S.frame++, perPass: moving ? 1 : 2 });
+      const out = post.finish(hdr, none, S.t, { ...st.grade, fade: 1 });
+      glx.draw(blit, null, { uTex: out });
+    }
+    $('stat').textContent = `${w}×${h}　${S.acc} サンプル　${fpsS.toFixed(0)} fps`;
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+main().catch((e) => { const el = $('loading'); el.style.display = 'flex'; el.textContent = 'このブラウザでは描けませんでした：' + (e && e.message ? e.message : e); console.error(e); });
+
+return {  };
+})();
+
+})();
+</script>
+</body></html>
